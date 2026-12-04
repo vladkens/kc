@@ -62,8 +62,8 @@ pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<E
 
   let out = child.stdout.take().map(|x| PipeReader::from(OwnedFd::from(x))).or(shared);
   let err = child.stderr.take().map(|x| PipeReader::from(OwnedFd::from(x)));
-  let out = out.map(|x| Stream { from: x, to: Box::new(io::stdout()), held: Vec::new() });
-  let err = err.map(|x| Stream { from: x, to: Box::new(io::stderr()), held: Vec::new() });
+  let out = out.map(|x| Stream { from: x, to: Box::new(io::stdout()), held: vec![], sent: 0 });
+  let err = err.map(|x| Stream { from: x, to: Box::new(io::stderr()), held: vec![], sent: 0 });
   let mut streams: Vec<Stream> = out.into_iter().chain(err).collect();
   let mask = Mask::new(values);
 
@@ -156,7 +156,7 @@ fn pump(mask: &Mask, streams: &mut Vec<Stream>, pid: Option<i32>) -> bool {
     // SAFETY: poll writes only to the fds.len() entries of fds.
     let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
     if n == 0 {
-      streams.retain_mut(|x| !x.short() || x.write(mask, &[]));
+      streams.retain_mut(|x| !x.short() || x.release());
     }
 
     if ended && n == 0 {
@@ -173,17 +173,27 @@ fn pump(mask: &Mask, streams: &mut Vec<Stream>, pid: Option<i32>) -> bool {
   false
 }
 
-/// A pipe from the command, where its output goes, and what's held back of a value cut by a read.
+/// A pipe from the command and where its output goes.
 struct Stream {
   from: PipeReader,
   to: Box<dyn Write>,
+  /// What's held back as it may begin a value cut by a read.
   held: Vec<u8>,
+  /// The bytes of `held` a pause let out, kept so the rest of a value they begin is masked.
+  sent: usize,
 }
 
 impl Stream {
-  /// Whether what's held back is too short to tell a key, the end of a prompt more likely.
+  /// Whether what's held back and not let out is too short to tell a key from a prompt's end.
   fn short(&self) -> bool {
-    (1..MIN).contains(&self.held.len())
+    self.sent < self.held.len() && self.held.len() < MIN
+  }
+
+  /// Lets out what's held back after a pause: a prompt's end more likely than a key's start.
+  fn release(&mut self) -> bool {
+    let done = self.to.write_all(&self.held[self.sent..]).and_then(|()| self.to.flush());
+    self.sent = self.held.len();
+    written(done)
   }
 
   /// Reads what's there and passes it on masked; false once the pipe or the output is closed.
@@ -199,14 +209,19 @@ impl Stream {
 
   /// Writes `chunk` masked, or all that's held back if it's empty; false if the output is closed.
   fn write(&mut self, mask: &Mask, chunk: &[u8]) -> bool {
-    match mask.feed(&mut self.held, chunk, &mut self.to) {
-      Ok(()) => true,
-      // A closed pipe, as `| head` closes it, ends the command by SIGPIPE, as it would without kc.
-      Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
-      Err(e) => {
-        let _ = writeln!(io::stderr(), "kc: cannot pass on the output: {e}");
-        false
-      }
+    written(mask.feed(&mut self.held, &mut self.sent, chunk, &mut self.to))
+  }
+}
+
+/// Whether a write went out; an error but a closed pipe is reported.
+fn written(done: io::Result<()>) -> bool {
+  match done {
+    Ok(()) => true,
+    // A closed pipe, as `| head` closes it, ends the command by SIGPIPE, as it would without kc.
+    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
+    Err(e) => {
+      let _ = writeln!(io::stderr(), "kc: cannot pass on the output: {e}");
+      false
     }
   }
 }
@@ -225,18 +240,26 @@ impl Mask {
     Mask { values, hit: Cell::new(false) }
   }
 
-  /// Writes `held` and `chunk` masked, keeping back what may begin a value; an empty chunk ends.
-  fn feed(&self, held: &mut Vec<u8>, chunk: &[u8], to: &mut impl Write) -> io::Result<()> {
+  /// Writes `held` past its `sent` bytes and `chunk` masked, keeping back a value's start.
+  fn feed(
+    &self,
+    held: &mut Vec<u8>,
+    sent: &mut usize,
+    chunk: &[u8],
+    to: &mut impl Write,
+  ) -> io::Result<()> {
     held.extend_from_slice(chunk);
-    let (out, n) = self.replace(held, chunk.is_empty());
+    let (out, n) = self.replace(held, *sent, chunk.is_empty());
     to.write_all(&out)?;
     to.flush()?;
-    held.drain(..held.len() - n);
+    let cut = held.len() - n;
+    held.drain(..cut);
+    *sent = sent.saturating_sub(cut);
     Ok(())
   }
 
-  /// `x` with the values replaced, and the length of its end held back unless `end`.
-  fn replace(&self, x: &[u8], end: bool) -> (Vec<u8>, usize) {
+  /// `x` past its `sent` bytes with the values replaced, and the length held back unless `end`.
+  fn replace(&self, x: &[u8], sent: usize, end: bool) -> (Vec<u8>, usize) {
     let mut out = Vec::with_capacity(x.len());
     let mut i = 0;
     while i < x.len() {
@@ -253,7 +276,10 @@ impl Mask {
         continue;
       }
 
-      out.push(x[i]);
+      if i >= sent {
+        out.push(x[i]);
+      }
+
       i += 1;
     }
 
@@ -269,9 +295,9 @@ mod tests {
   fn masked(values: &[(&str, &str)], chunks: &[&str]) -> String {
     let values = values.iter().map(|(k, x)| (k.to_string(), x.as_bytes().to_vec())).collect();
     let mask = Mask::new(values);
-    let (mut held, mut out) = (Vec::new(), Vec::new());
+    let (mut held, mut sent, mut out) = (Vec::new(), 0, Vec::new());
     for x in chunks.iter().chain([&""]) {
-      mask.feed(&mut held, x.as_bytes(), &mut out).unwrap();
+      mask.feed(&mut held, &mut sent, x.as_bytes(), &mut out).unwrap();
     }
 
     String::from_utf8(out).unwrap()
@@ -311,7 +337,21 @@ mod tests {
   #[test]
   fn what_isnt_a_value_goes_on_at_once() {
     let mask = Mask::new(vec![("A".into(), b"hf_secret".to_vec())]);
-    assert_eq!(mask.replace(b"line\n", false), (b"line\n".to_vec(), 0));
-    assert_eq!(mask.replace(b"x hf", false), (b"x ".to_vec(), 2));
+    assert_eq!(mask.replace(b"line\n", 0, false), (b"line\n".to_vec(), 0));
+    assert_eq!(mask.replace(b"x hf", 0, false), (b"x ".to_vec(), 2));
+  }
+
+  #[test]
+  fn a_key_let_out_by_a_pause_has_its_rest_masked() {
+    let mask = Mask::new(vec![("A".into(), b"hf_secret".to_vec())]);
+    for (rest, want) in [("_secret y", "x hf<kc:A> y"), ("x", "x hfx")] {
+      let (mut held, mut sent, mut out) = (Vec::new(), 0, Vec::new());
+      mask.feed(&mut held, &mut sent, b"x hf", &mut out).unwrap();
+      out.extend_from_slice(&held);
+      sent = held.len();
+      mask.feed(&mut held, &mut sent, rest.as_bytes(), &mut out).unwrap();
+      mask.feed(&mut held, &mut sent, b"", &mut out).unwrap();
+      assert_eq!(String::from_utf8(out).unwrap(), want);
+    }
   }
 }
