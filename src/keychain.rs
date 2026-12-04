@@ -36,7 +36,9 @@ pub fn index() -> io::Result<Index> {
   let keys = parse_dump(&out.stdout);
   if signed() {
     for ((name, scope), _) in keys.iter().filter(|(_, ours)| !**ours) {
-      if let Err(e) = migrate(name, scope) {
+      // Not one another kc moved since the dump, nor one in a locked keychain: as `read` does.
+      let old = matches!(copy(name, scope, false), Err(AUTH_FAILED)) && !marked(name, scope);
+      if old && let Err(e) = migrate(name, scope) {
         eprintln!("kc: {e}");
       }
     }
