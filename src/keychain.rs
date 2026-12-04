@@ -6,10 +6,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, c_void};
+use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::{mem, ptr, slice};
+use std::{env, mem, ptr, slice};
 
 use crate::{bad, is_name};
 
@@ -114,6 +115,14 @@ pub fn delete(name: &str, scope: &str) -> io::Result<()> {
 
 /// Moves an item `security` saved to kc: read and deleted through it, then saved by kc.
 fn migrate(name: &str, scope: &str) -> io::Result<Vec<u8>> {
+  // One kc at a time: `security` on an item another kc moved meanwhile would ask for the login
+  // password. The lock is on kc's own file, which needs no folder kc can write to.
+  let lock = File::open(env::current_exe()?)?;
+  lock.lock()?;
+  if marked(name, scope) {
+    return copy(name, scope, false).map_err(|x| failed("read", name, scope, x));
+  }
+
   let value = security_read(name, scope)?;
   held(|| {
     // Another kc moving it at the same time leaves it kc's own.
