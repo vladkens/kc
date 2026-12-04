@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicI32, Ordering};
 /// Values shorter than this stay as they are: masking them would garble the output.
 const MIN: usize = 4;
 
+/// Milliseconds of quiet after which what may begin a value goes out, so a prompt shows.
+const IDLE: i32 = 100;
+
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static TTY: AtomicI32 = AtomicI32::new(-1);
 const SIGNALS: [i32; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP];
@@ -124,16 +127,21 @@ fn pump(mask: &Mask, streams: &mut Vec<Stream>, pid: Option<i32>) -> bool {
   let mut chunk = [0; 8192];
   while !streams.is_empty() {
     let ended = pid.is_some_and(exited);
+    let held = streams.iter().any(|x| !x.held.is_empty());
     let wait = match (pid, ended) {
-      (None, _) => -1,
       (_, true) => 0,
-      _ => 100,
+      (None, _) if !held => -1,
+      _ => IDLE,
     };
 
     let fd = |x: &Stream| libc::pollfd { fd: x.from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     let mut fds: Vec<_> = streams.iter().map(fd).collect();
     // SAFETY: poll writes only to the fds.len() entries of fds.
     let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
+    if n == 0 {
+      streams.retain_mut(|x| x.held.is_empty() || x.write(mask, &[]));
+    }
+
     if ended && n == 0 {
       return true;
     }
@@ -164,8 +172,13 @@ impl Stream {
       Err(_) => 0,
     };
 
-    match mask.feed(&mut self.held, &chunk[..n], &mut self.to) {
-      Ok(()) => n > 0,
+    self.write(mask, &chunk[..n]) && n > 0
+  }
+
+  /// Writes `chunk` masked, or all that's held back if it's empty; false if the output is closed.
+  fn write(&mut self, mask: &Mask, chunk: &[u8]) -> bool {
+    match mask.feed(&mut self.held, chunk, &mut self.to) {
+      Ok(()) => true,
       // A closed pipe, as `| head` closes it, ends the command by SIGPIPE, as it would without kc.
       Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
       Err(e) => {
