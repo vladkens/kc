@@ -4,7 +4,7 @@
 //! A key is a generic password with the service `kc:<name>` and the account its scope.
 //! `/usr/bin/security` lists them, and moves over the items it saved for kc before.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, c_void};
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
@@ -32,7 +32,17 @@ pub fn index() -> io::Result<Index> {
     return Err(bad("cannot read the keychain"));
   }
 
-  Ok(parse_dump(&out.stdout))
+  // Keys `security` saved, as the Python kc did, any program reads: a signed kc takes them over.
+  let keys = parse_dump(&out.stdout);
+  if signed() {
+    for ((name, scope), _) in keys.iter().filter(|(_, ours)| !**ours) {
+      if let Err(e) = migrate(name, scope) {
+        eprintln!("kc: {e}");
+      }
+    }
+  }
+
+  Ok(keys.into_keys().collect())
 }
 
 /// The first of `scopes` that has `name`.
@@ -409,10 +419,11 @@ fn quote(x: &[u8]) -> Vec<u8> {
   quoted
 }
 
-/// The kc keys in `security dump-keychain`'s output: a block per item, starting `keychain: `.
-fn parse_dump(dump: &[u8]) -> Index {
+/// The kc keys in `security dump-keychain`'s output, a block per item starting `keychain: `, and
+/// whether each has kc's creator code.
+fn parse_dump(dump: &[u8]) -> BTreeMap<(String, String), bool> {
   let lines: Vec<&[u8]> = dump.split(|x| *x == b'\n').collect();
-  let mut found = Index::new();
+  let mut found = BTreeMap::new();
   for block in lines.split(|x| x.starts_with(b"keychain: ")) {
     if !block.iter().any(|x| x.starts_with(b"class: \"genp\"")) {
       continue;
@@ -429,7 +440,8 @@ fn parse_dump(dump: &[u8]) -> Index {
       && is_name(name)
       && !scope.is_empty()
     {
-      found.insert((name.to_string(), scope));
+      let ours = block.iter().any(|x| x.trim_ascii_start() == br#""crtr"<uint32>="kc  ""#);
+      found.insert((name.to_string(), scope), ours);
     }
   }
 
@@ -500,6 +512,7 @@ version: 512
 class: "genp"
 attributes:
     "acct"<blob>=0x7E2FD0B4  "~/\320\264"
+    "crtr"<uint32>="kc  "
     "svce"<blob>="kc:API_KEY"
 keychain: "/Users/a/Library/Keychains/login.keychain-db"
 version: 512
@@ -520,8 +533,9 @@ attributes:
     "acct"<blob>=<NULL>
     "svce"<blob>="kc:NO_SCOPE"
 "#;
-    let want = [("API_KEY", "~/д"), ("HF_TOKEN", "global")];
-    let want: Index = want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let want = [("API_KEY", "~/д", true), ("HF_TOKEN", "global", false)];
+    let want: BTreeMap<_, _> =
+      want.iter().map(|(a, b, c)| ((a.to_string(), b.to_string()), *c)).collect();
     assert_eq!(parse_dump(dump), want);
   }
 
