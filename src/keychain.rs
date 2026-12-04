@@ -70,7 +70,24 @@ pub fn read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
 pub fn store(name: &str, scope: &str, value: &[u8]) -> io::Result<()> {
   let mut status = add(name, scope, value);
   if status == DUPLICATE {
-    status = held(|| delete(name, scope).map(|_| add(name, scope, value)))?;
+    // The old value, put back if the new one can't be saved after the delete.
+    let old = if marked(name, scope) {
+      copy(name, scope, false).ok()
+    } else {
+      security_read(name, scope).ok()
+    };
+
+    status = held(|| -> io::Result<i32> {
+      delete(name, scope)?;
+      let status = add(name, scope, value);
+      if status != 0
+        && let Some(old) = &old
+      {
+        add(name, scope, old);
+      }
+
+      Ok(status)
+    })?;
   }
 
   match status {
