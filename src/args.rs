@@ -1,35 +1,49 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/kc
 //! The command line: kc's commands and their arguments, parsed by hand, and the help.
 
-use std::io;
+use std::env;
+use std::io::{self, IsTerminal};
 
 use crate::{bad, is_name};
 
 /// `kc help`: the commands, a line each; a command's details are in `COMMANDS`.
-pub const HELP: &str = concat!(
-  "kc ",
-  env!("CARGO_PKG_VERSION"),
-  ": secrets in the macOS Keychain, per project folder
+fn main_help() -> String {
+  let (b, c) = (|x: &str| paint("1", x), |x: &str| paint("36", x));
+  let cmds = [
+    ("set <name>", "Prompt for a value and save it"),
+    ("gen <name> [length]", "Save a random value and copy it"),
+    ("get <name>", "Write a value to a pipe, never to a terminal"),
+    ("copy <name>", "Copy a value to the clipboard"),
+    ("rm <name>", "Delete a key"),
+    ("ls", "List the keys visible here"),
+    ("run [name...] -- <cmd>", "Run a command with the keys in its environment"),
+    ("import [file]", "Move a .env file's values into the Keychain"),
+  ];
+  let cmds: Vec<String> =
+    cmds.iter().map(|(x, what)| format!("  {} {what}", c(&format!("{x:<22}")))).collect();
 
-Usage: kc <command> [args]
+  format!(
+    "{} {}: secrets in the macOS Keychain, per project folder\n\n{} kc <command> [args]\n\n{}\n{}\n\n\
+     {} a key is saved for this folder (a Git repo's main checkout) and found\n\
+     from here up to /, then in the global scope; {} the global scope only.\n\n\
+     Details: {}\nDocs: {}\n",
+    b("kc"),
+    env!("CARGO_PKG_VERSION"),
+    b("Usage:"),
+    b("Commands:"),
+    cmds.join("\n"),
+    b("Scopes:"),
+    c("-g:"),
+    c("kc help <command>"),
+    env!("CARGO_PKG_REPOSITORY"),
+  )
+}
 
-Commands:
-  set <name>              prompt for a value and save it
-  gen <name> [length]     save a random value and copy it
-  get <name>              write a value to a pipe, never to a terminal
-  copy <name>             copy a value to the clipboard
-  rm <name>               delete a key
-  ls                      the keys visible here
-  run [name...] -- <cmd>  run a command with the keys in its environment
-  import [file]           move a .env file's values into the Keychain
-
-A key is saved in this folder's scope, a Git repo's main checkout in a repo,
-and found from here up to /, then in the global scope; -g: the global scope.
-Details: kc help <command>
-Docs: ",
-  env!("CARGO_PKG_REPOSITORY"),
-  "\n"
-);
+/// Colored when stdout is a terminal and NO_COLOR isn't set (https://no-color.org).
+fn paint(code: &str, x: &str) -> String {
+  let on = io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none_or(|x| x.is_empty());
+  if on { format!("\x1b[{code}m{x}\x1b[0m") } else { x.to_string() }
+}
 
 /// Each command's help, for `kc help <command>` and `kc <command> --help`.
 const COMMANDS: &[(&str, &str)] = &[
@@ -132,8 +146,11 @@ pub enum Cmd {
   Import { file: String },
 }
 
-pub fn help(cmd: Option<&str>) -> &'static str {
-  COMMANDS.iter().find(|(x, _)| Some(*x) == cmd).map_or(HELP, |(_, x)| x)
+pub fn help(cmd: Option<&str>) -> String {
+  match COMMANDS.iter().find(|(x, _)| Some(*x) == cmd) {
+    Some((_, x)) => x.replacen("Usage:", &paint("1", "Usage:"), 1),
+    None => main_help(),
+  }
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> io::Result<Cmd> {
@@ -324,10 +341,27 @@ mod tests {
     }
   }
 
+  /// What the terminal shows: a color's codes take no column.
+  fn plain(x: &str) -> String {
+    let mut text = String::new();
+    let mut code = false;
+    for x in x.chars() {
+      match x {
+        '\x1b' => code = true,
+        'm' if code => code = false,
+        _ if !code => text.push(x),
+        _ => {}
+      }
+    }
+
+    text
+  }
+
   #[test]
   fn help_fits_80_columns() {
-    assert!(HELP.starts_with(&format!("kc {}: ", env!("CARGO_PKG_VERSION"))));
-    for (_, text) in COMMANDS.iter().chain([&("", HELP)]) {
+    let main = plain(&help(None));
+    assert!(main.starts_with(&format!("kc {}: ", env!("CARGO_PKG_VERSION"))));
+    for text in COMMANDS.iter().map(|(_, x)| x.to_string()).chain([main]) {
       for x in text.lines() {
         assert!(x.chars().count() <= 80, "wider than 80 columns: {x}");
       }
@@ -337,8 +371,8 @@ mod tests {
   #[test]
   fn every_command_has_help() {
     for x in ["set", "gen", "get", "copy", "rm", "ls", "run", "import"] {
-      assert!(help(Some(x)).starts_with(&format!("Usage: kc {x}")), "{x}");
-      assert!(HELP.contains(&format!("\n  {x} ")), "{x}");
+      assert!(plain(&help(Some(x))).starts_with(&format!("Usage: kc {x}")), "{x}");
+      assert!(plain(&help(None)).contains(&format!("\n  {x} ")), "{x}");
     }
   }
 }
