@@ -7,8 +7,9 @@
 use std::collections::BTreeSet;
 use std::ffi::{CStr, c_void};
 use std::io::{self, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::{ptr, slice};
+use std::{mem, ptr, slice};
 
 use crate::{bad, is_name};
 
@@ -59,8 +60,7 @@ pub fn read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
 pub fn store(name: &str, scope: &str, value: &[u8]) -> io::Result<()> {
   let mut status = add(name, scope, value);
   if status == DUPLICATE {
-    delete(name, scope)?;
-    status = add(name, scope, value);
+    status = held(|| delete(name, scope).map(|_| add(name, scope, value)))?;
   }
 
   match status {
@@ -82,13 +82,32 @@ pub fn delete(name: &str, scope: &str) -> io::Result<()> {
 /// Moves an item `security` saved to kc: read and deleted through it, then saved by kc.
 fn migrate(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   let value = security_read(name, scope)?;
-  security_delete(name, scope)?;
-  if add(name, scope, &value) != 0 {
-    let lost = format!("{} lost while moving it to kc, kc set it again", label(name, scope));
-    security_store(name, scope, &value).map_err(|_| bad(lost))?;
-  }
+  held(|| {
+    security_delete(name, scope)?;
+    if add(name, scope, &value) != 0 {
+      let lost = format!("{} lost while moving it to kc, kc set it again", label(name, scope));
+      security_store(name, scope, &value).map_err(|_| bad(lost))?;
+    }
 
-  Ok(value)
+    Ok(value)
+  })
+}
+
+/// Runs `f` with the signals that end kc held, as between a delete and a save only kc has a key.
+fn held<T>(f: impl FnOnce() -> T) -> T {
+  // SAFETY: signal masks of plain numbers, kc's own put back after.
+  unsafe {
+    let (mut set, mut old) = (mem::zeroed(), mem::zeroed());
+    libc::sigemptyset(&mut set);
+    for x in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+      libc::sigaddset(&mut set, x);
+    }
+
+    libc::sigprocmask(libc::SIG_BLOCK, &set, &mut old);
+    let x = f();
+    libc::sigprocmask(libc::SIG_SETMASK, &old, ptr::null_mut());
+    x
+  }
 }
 
 fn failed(action: &str, name: &str, scope: &str, status: i32) -> io::Error {
@@ -317,6 +336,8 @@ fn security_store(name: &str, scope: &str, value: &[u8]) -> io::Result<()> {
 
   let mut command = Command::new(SECURITY);
   command.arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+  // A group of its own, out of the terminal's reach: Ctrl+C would stop it halfway.
+  command.process_group(0);
   let mut child = command.spawn()?;
   if let Some(mut stdin) = child.stdin.take() {
     stdin.write_all(&line)?;
@@ -333,7 +354,8 @@ fn security_store(name: &str, scope: &str, value: &[u8]) -> io::Result<()> {
 fn security_delete(name: &str, scope: &str) -> io::Result<()> {
   let service = format!("kc:{name}");
   let args = ["delete-generic-password", "-a", scope, "-s", &service];
-  match Command::new(SECURITY).args(args).output()?.status.code() {
+  // A group of its own, out of the terminal's reach: Ctrl+C would stop it halfway.
+  match Command::new(SECURITY).args(args).process_group(0).output()?.status.code() {
     Some(0) => Ok(()),
     Some(NOT_FOUND) => Err(bad(format!("no {}", label(name, scope)))),
     _ => Err(bad(format!("cannot delete {}", label(name, scope)))),
