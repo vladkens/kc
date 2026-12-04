@@ -168,8 +168,10 @@ fn failed(action: &str, name: &str, scope: &str, status: i32) -> io::Error {
   let label = label(name, scope);
   match status {
     ITEM_NOT_FOUND => bad(format!("no {label}")),
-    INTERACTION_NOT_ALLOWED => {
-      let hint = "if the keychain is locked, security unlock-keychain opens it";
+    // A save to a locked keychain, with prompts off, fails as a wrong password (seen over ssh).
+    x if x == INTERACTION_NOT_ALLOWED || x == AUTH_FAILED && action == "save" => {
+      let hint = "if the keychain is locked, security unlock-keychain opens it, over ssh in the \
+                  same session (kc help load)";
       bad(format!("cannot {action} {label}: {} {hint}", message(status)))
     }
     x => bad(format!("cannot {action} {label}: {}", message(x))),

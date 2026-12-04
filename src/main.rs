@@ -1,11 +1,13 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/kc
 //! kc: secrets in the macOS Keychain per project folder, run into commands as environment
 //! variables. The Keychain is reached through Security.framework (`keychain.rs`), a key's scope
-//! is a folder or global (`scope.rs`), `.env` files hold `kc://` references (`dotenv.rs`), and
-//! `set` reads a value masked (`prompt.rs`).
+//! is a folder or global (`scope.rs`), `.env` files hold `kc://` references (`dotenv.rs`),
+//! `set` reads a value masked (`prompt.rs`), and `dump` and `load` move keys between Macs
+//! (`dump.rs`).
 
 mod args;
 mod dotenv;
+mod dump;
 mod keychain;
 mod mask;
 mod prompt;
@@ -13,7 +15,7 @@ mod scope;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -57,6 +59,8 @@ fn start(cmd: Cmd) -> io::Result<ExitCode> {
     Cmd::Ls { all } => ls(all)?,
     Cmd::Run { names, env_file, mask, cmd } => return run(&names, env_file.as_deref(), mask, &cmd),
     Cmd::Import { file } => return import(&file),
+    Cmd::Dump { names } => dump(&names)?,
+    Cmd::Load => return load(),
   }
 
   Ok(ExitCode::SUCCESS)
@@ -281,6 +285,65 @@ fn import(file: &str) -> io::Result<ExitCode> {
   }
 
   Ok(ExitCode::SUCCESS)
+}
+
+/// Writes keys for `kc load`: every key, or each of `names` in every scope it is in.
+fn dump(names: &[String]) -> io::Result<()> {
+  if io::stdout().is_terminal() {
+    return Err(bad(
+      "not printing secrets to the terminal, pipe them: kc dump | ssh <host> kc load",
+    ));
+  }
+
+  let mut keys = keychain::index()?;
+  if let Some(x) = names.iter().find(|x| !keys.iter().any(|(name, _)| name == *x)) {
+    return Err(bad(format!("no kc:{x}")));
+  }
+
+  if !names.is_empty() {
+    keys.retain(|(name, _)| names.contains(name));
+  }
+
+  // Every value first: a key kc can't read stops the dump before kc load gets a part of it.
+  let mut text = String::new();
+  for (name, scope) in &keys {
+    text += &dump::line(name, scope, &keychain::read(name, scope)?);
+  }
+
+  let mut out = io::stdout().lock();
+  out.write_all(text.as_bytes())?;
+  out.flush()
+}
+
+/// Saves the keys `kc dump` wrote, each in its scope; one already there is skipped.
+fn load() -> io::Result<ExitCode> {
+  if io::stdin().is_terminal() {
+    return Err(bad("reads kc dump's output: kc dump | ssh <host> kc load"));
+  }
+
+  let mut text = Vec::new();
+  io::stdin().lock().read_to_end(&mut text)?;
+  let keys = dump::parse(&text)?;
+  // A dump that failed on the other end leaves nothing here; a pipe's status is kc load's.
+  if keys.is_empty() {
+    return Err(bad("no keys to load"));
+  }
+
+  let mut have = keychain::index()?;
+  let mut code = ExitCode::SUCCESS;
+  for (name, scope, value) in keys {
+    let label = keychain::label(&name, &scope);
+    if !have.insert((name.clone(), scope.clone())) {
+      println!("{label} skipped: there already");
+      code = ExitCode::FAILURE;
+      continue;
+    }
+
+    keychain::store(&name, &scope, &value)?;
+    println!("{label} saved");
+  }
+
+  Ok(code)
 }
 
 fn pbcopy(value: &[u8]) -> io::Result<()> {
