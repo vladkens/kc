@@ -10,7 +10,7 @@ use crate::{bad, is_name};
 fn main_help() -> String {
   let (b, c) = (|x: &str| paint("1", x), |x: &str| paint("36", x));
   let cmds = [
-    ("set <name>", "Prompt for a value and save it"),
+    ("set <name>", "Save a value from a prompt or stdin"),
     ("gen <name> [length]", "Save a random value and copy it"),
     ("get <name>", "Write a value to a pipe, never to a terminal"),
     ("copy <name>", "Copy a value to the clipboard"),
@@ -56,6 +56,11 @@ Prompt for a value and save it as <name> in this folder's scope, or the global
 one with -g, in place of one there. The value is read from the terminal and
 shown as stars; a pasted one may span lines. Enter saves, Ctrl+U clears, Ctrl+C
 cancels.
+
+When stdin is a pipe or a file, the value is read from it as it is, but for the
+newline ending a one-line value: kc set SSH_KEY < ~/.ssh/id_ed25519. A binary
+value is refused, since a variable can't hold it: base64 it, as with
+base64 -i cert.p12 | kc set CERT, and decode it where it is used.
 ",
   ),
   (

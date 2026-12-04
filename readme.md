@@ -26,7 +26,7 @@ kc run -- hf whoami    # hf gets HF_TOKEN in its environment
 - 🚀 **`kc run`** puts keys in a command's environment; `.env` files keep `kc://` references
 - 📥 `kc import` moves a `.env` file's values into the Keychain and rewrites the file
 - 🤖 **Masked in pipes and logs**: a printed key shows as `<kc:NAME>`; `--no-mask` for data
-- ⌨️ A masked prompt with stars; pastes of a few KB work, line breaks too (private keys)
+- ⌨️ A masked prompt with stars, pasted line breaks too (private keys); or a file or a pipe
 - 🎲 `kc gen` saves a random value and copies it
 - 🪶 One small signed binary: the Keychain gives keys to kc alone, other apps ask you first
 
@@ -49,6 +49,7 @@ make build && cp target/release/kc /usr/local/bin/
 
 ```sh
 kc set OPENAI_API_KEY            # this folder's scope; -g: the global one
+kc set CERT < cert.pem           # from a file or a pipe, as it is
 kc ls                            # the keys visible here and their scopes
 kc run -- npm run dev            # this folder's keys in the environment
 kc run GH_TOKEN -- gh repo list  # a global key, by name
