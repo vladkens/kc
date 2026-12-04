@@ -31,8 +31,7 @@ Docs: ",
   "\n"
 );
 
-/// Each command's help, for `kc help <command>` and `kc <command> --help`: its usage, then what it
-/// does in full.
+/// Each command's help, for `kc help <command>` and `kc <command> --help`.
 const COMMANDS: &[(&str, &str)] = &[
   (
     "set",

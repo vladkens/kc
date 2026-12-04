@@ -21,8 +21,7 @@ use std::{env, fs};
 
 use args::Cmd;
 
-/// A reference to a key in `.env` or the environment: `kc://NAME`, or `kc://` for the variable's
-/// own name.
+/// A key's reference in `.env` or the environment: `kc://NAME`, `kc://` for the variable's name.
 const REF: &str = "kc://";
 
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -149,8 +148,7 @@ fn ls(all: bool) -> io::Result<()> {
   Ok(())
 }
 
-/// Execs `cmd` with the keys of this folder's scopes, the named ones and the `kc://` references
-/// set; returns only when it can't.
+/// Execs `cmd` with the keys set; returns only when it can't run it.
 fn run(names: &[String], env_file: Option<&str>, cmd: &[String]) -> io::Result<ExitCode> {
   let scopes = scope::cascade(false)?;
   let dirs = &scopes[..scopes.len() - 1];

@@ -14,8 +14,7 @@ use crate::{bad, is_name};
 const SECURITY: &str = "/usr/bin/security";
 // errSecItemNotFound, as security's exit code.
 const NOT_FOUND: i32 = 44;
-// security -i reads a command of at most 4095 bytes, its newline included; the rest of a longer
-// line would run as the next command.
+// security -i reads lines of at most 4095 bytes; the rest of a longer one would run as a command.
 const LINE_MAX: usize = 4095;
 
 pub type Index = BTreeSet<(String, String)>;
@@ -48,15 +47,13 @@ pub fn read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
     return Err(bad(format!("no {}", label(name, scope))));
   }
 
-  // -g writes the value to stderr, quoted or in hex: `password: "abc"`, `password: 0x616263
-  // "abc"`.
+  // -g prints the value on stderr: `password: "abc"`, or in hex when it isn't printable.
   let line = out.stderr.split(|x| *x == b'\n').find_map(|x| x.strip_prefix(b"password: "));
   let value = line.filter(|_| out.status.success()).and_then(blob);
   value.ok_or_else(|| bad(format!("cannot read {}", label(name, scope))))
 }
 
-/// Saves `value` in place of one there. It goes in on security's stdin when it fits a line, else
-/// as an argument, which `ps` shows while security runs.
+/// Saves `value` over one there; one too long for a stdin line goes as an argument, seen in `ps`.
 pub fn store(name: &str, scope: &str, value: &[u8]) -> io::Result<()> {
   let (service, label) = (format!("kc:{name}"), label(name, scope));
   let args = ["add-generic-password", "-U", "-a", scope, "-s", &service, "-l", &label, "-w"];

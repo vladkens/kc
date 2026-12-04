@@ -18,8 +18,7 @@ pub fn here(global: bool) -> io::Result<String> {
   Ok(short(&root, &home()))
 }
 
-/// The scopes a key is looked up in from here, nearest first: this folder and its parents, from
-/// a worktree on through the main checkout and its parents, then `global`.
+/// The scopes a key is looked up in from here, nearest first, `global` last.
 pub fn cascade(global: bool) -> io::Result<Vec<String>> {
   if global {
     return Ok(vec![GLOBAL.into()]);
