@@ -19,7 +19,15 @@ const IDLE: i32 = 100;
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static TTY: AtomicI32 = AtomicI32::new(-1);
-const SIGNALS: [i32; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP];
+const SIGNALS: [i32; 7] = [
+  libc::SIGINT,
+  libc::SIGQUIT,
+  libc::SIGTERM,
+  libc::SIGHUP,
+  libc::SIGUSR1,
+  libc::SIGUSR2,
+  libc::SIGALRM,
+];
 
 /// Runs `command` with each value in its stdout and stderr, those not a terminal, as `<kc:NAME>`.
 pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<ExitStatus> {
