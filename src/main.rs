@@ -226,6 +226,7 @@ fn run(names: &[String], env_file: Option<&str>, cmd: &[String]) -> io::Result<E
   Ok(ExitCode::from(code.clamp(0, 255) as u8))
 }
 
+/// Reports a command kc can't run, with a shell's codes: 127 if it isn't found, else 126.
 fn cannot_run(cmd: &str, e: io::Error) -> ExitCode {
   if e.kind() == io::ErrorKind::NotFound {
     eprintln!("kc: {cmd}: command not found");

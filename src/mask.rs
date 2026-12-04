@@ -1,6 +1,5 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/kc
-//! A command run with the values kc gave it masked in its output, as `op run` masks them: a
-//! command that prints a key doesn't put it in an agent's chat or a log.
+//! A command's output with the values kc gave it masked, as `op run` masks them.
 
 use std::cmp::Reverse;
 use std::fs::File;
@@ -18,8 +17,7 @@ static CHILD: AtomicI32 = AtomicI32::new(0);
 static TTY: AtomicI32 = AtomicI32::new(-1);
 const SIGNALS: [i32; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP];
 
-/// Runs `command` with its stdout and stderr, those that aren't a terminal, passed on through kc
-/// with each value replaced by `<kc:NAME>`.
+/// Runs `command` with each value in its stdout and stderr, those not a terminal, as `<kc:NAME>`.
 pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<ExitStatus> {
   let pipe = |tty: bool| if tty { Stdio::inherit() } else { Stdio::piped() };
   command.stdout(pipe(io::stdout().is_terminal())).stderr(pipe(io::stderr().is_terminal()));
@@ -32,6 +30,7 @@ pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<E
     shared = Some(reader);
   }
 
+  // kc's ends of the pipes close with the command, so the pipes end when the command does.
   let mut child = command.spawn()?;
   drop(command);
 
@@ -50,21 +49,20 @@ pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<E
 
   let out = child.stdout.take().map(|x| PipeReader::from(OwnedFd::from(x))).or(shared);
   let err = child.stderr.take().map(|x| PipeReader::from(OwnedFd::from(x)));
-  let out = out.map(|x| Stream(x, Box::new(io::stdout()), Vec::new()));
-  let err = err.map(|x| Stream(x, Box::new(io::stderr()), Vec::new()));
+  let out = out.map(|x| Stream { from: x, to: Box::new(io::stdout()), held: Vec::new() });
+  let err = err.map(|x| Stream { from: x, to: Box::new(io::stderr()), held: Vec::new() });
   let mut streams: Vec<Stream> = out.into_iter().chain(err).collect();
   let mask = Mask::new(values);
 
-  // The command ended, but what it left running holds its pipes: kc exits with the command, as
-  // without masking, and a process of its own passes the rest on.
-  if pump(&mask, &mut streams, pid) {
+  // Ended with its pipes held by what it left running: kc exits, a fork of it passes the rest on.
+  if pump(&mask, &mut streams, Some(pid)) {
     // SAFETY: kc has one thread here; the copy ignores the signals the group gets and exits.
     if unsafe { libc::fork() } == 0 {
       for x in SIGNALS {
         unsafe { libc::signal(x, libc::SIG_IGN) };
       }
 
-      pump(&mask, &mut streams, 0);
+      pump(&mask, &mut streams, None);
       unsafe { libc::_exit(0) };
     }
   }
@@ -105,8 +103,8 @@ fn one_file() -> bool {
   out.is_some() && out == id(io::stderr().as_fd())
 }
 
-/// Whether the command `pid` has ended, left unreaped.
-fn ended(pid: i32) -> bool {
+/// Whether the command `pid` has exited, left unreaped.
+fn exited(pid: i32) -> bool {
   // SAFETY: waitid only writes to info.
   unsafe {
     let mut info: libc::siginfo_t = mem::zeroed();
@@ -115,19 +113,18 @@ fn ended(pid: i32) -> bool {
   }
 }
 
-/// Passes the streams on till they close, or, given the command's `pid`, till it has ended and
-/// nothing waits in them: true then.
-fn pump(mask: &Mask, streams: &mut Vec<Stream>, pid: i32) -> bool {
+/// Passes the streams on till they close; true once the command `pid` exited, with them drained.
+fn pump(mask: &Mask, streams: &mut Vec<Stream>, pid: Option<i32>) -> bool {
   let mut chunk = [0; 8192];
   while !streams.is_empty() {
-    let ended = pid > 0 && ended(pid);
+    let ended = pid.is_some_and(exited);
     let wait = match (pid, ended) {
-      (0, _) => -1,
+      (None, _) => -1,
       (_, true) => 0,
       _ => 100,
     };
 
-    let fd = |x: &Stream| libc::pollfd { fd: x.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let fd = |x: &Stream| libc::pollfd { fd: x.from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     let mut fds: Vec<_> = streams.iter().map(fd).collect();
     // SAFETY: poll writes only to the fds.len() entries of fds.
     let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
@@ -146,18 +143,22 @@ fn pump(mask: &Mask, streams: &mut Vec<Stream>, pid: i32) -> bool {
 }
 
 /// A pipe from the command, where its output goes, and what's held back of a value cut by a read.
-struct Stream(PipeReader, Box<dyn Write>, Vec<u8>);
+struct Stream {
+  from: PipeReader,
+  to: Box<dyn Write>,
+  held: Vec<u8>,
+}
 
 impl Stream {
   /// Reads what's there and passes it on masked; false once the pipe or the output is closed.
   fn pass(&mut self, mask: &Mask, chunk: &mut [u8]) -> bool {
-    let n = match self.0.read(chunk) {
+    let n = match self.from.read(chunk) {
       Ok(n) => n,
       Err(e) if e.kind() == io::ErrorKind::Interrupted => return true,
       Err(_) => 0,
     };
 
-    match mask.feed(&mut self.2, &chunk[..n], &mut self.1) {
+    match mask.feed(&mut self.held, &chunk[..n], &mut self.to) {
       Ok(()) => n > 0,
       // A closed pipe, as `| head` closes it, ends the command by SIGPIPE, as it would without kc.
       Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
@@ -180,8 +181,7 @@ impl Mask {
     Mask(values)
   }
 
-  /// Writes `chunk` after what `held` kept back, masked, and keeps back what may begin a value;
-  /// an empty chunk is the end, which writes it all.
+  /// Writes `held` and `chunk` masked, keeping back what may begin a value; an empty chunk ends.
   fn feed(&self, held: &mut Vec<u8>, chunk: &[u8], to: &mut impl Write) -> io::Result<()> {
     held.extend_from_slice(chunk);
     let (out, n) = self.replace(held, chunk.is_empty());
