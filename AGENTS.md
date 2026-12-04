@@ -6,7 +6,7 @@ Each fact has one source, which this file points to: what kc does is `readme.md`
 
 ## Scope
 
-- Host: macOS only. All Keychain access goes through `/usr/bin/security`: an item it creates trusts it, so kc reads without a prompt, and a rebuilt or updated kc needs no new grant. kc has no crypto of its own.
+- Host: macOS only. kc reaches the Keychain through Security.framework, with its own bindings in `keychain.rs`: an item it saves trusts its signature (Developer ID, identifier `com.vladkens.kc`), so a kc signed the same way reads without a prompt and any other program, `security` too, gets one. `security dump-keychain` lists the items, values unread. Every item `security` saved (the Python kc) moves to kc on the first command of a kc signed by a team that lists the keys (`ls`, `run`, `get` and the like), so no other program reads it silently; an unsigned build only reads it. kc has no crypto of its own.
 - An item is a generic password: service `kc:<NAME>`, account the scope (`~/<path>` or `global`), label `kc:<NAME> (<scope>)`. Never change this layout: the person's items are stored in it.
 - A value never shows up in a command line typed by a person or an agent, in a log or in a terminal: `kc get` refuses a terminal, `kc set` reads it masked.
 - Prefer a small own routine to a dependency. Change dependencies only with `cargo add` / `cargo remove` / `cargo upgrade`, never by hand.
@@ -21,7 +21,7 @@ Each fact has one source, which this file points to: what kc does is `readme.md`
 
 - `make check` (format; clippy with warnings denied; rust-lint's rules) and `make test` run before every commit.
 - Unit-test what breaks silently: the arguments, the scopes, `.env` parsing and rewriting, the parsing of `security`'s output, the prompt's keys. Unit tests never touch the Keychain.
-- The proof of a change to the Keychain or the prompt is the binary on this Mac: throwaway names in a scratch folder's scope, removed after.
+- The proof of a change to the Keychain or the prompt is the binary `make build` signs on this Mac (an unsigned build's items trust only that build): throwaway names in a scratch folder's scope, removed after. Never read a person's own keys with it: they would move to it.
 
 ## Workflow
 

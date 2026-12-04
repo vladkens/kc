@@ -16,8 +16,12 @@ check:
 test:
 	cargo test $(CARGO_FLAGS)
 
+# kc's items trust the signature of the kc that saved them: the Developer ID's, when this Mac has it.
 build:
 	cargo build $(CARGO_FLAGS)
+	if security find-identity -v -p codesigning | grep -q "Developer ID Application"; then \
+		codesign -f -s "Developer ID Application" -o runtime -i com.vladkens.kc --timestamp=none target/release/kc; \
+	fi
 	ls -lh target/release/kc
 
 update:

@@ -55,8 +55,7 @@ Usage: kc set <name> [-g]
 Prompt for a value and save it as <name> in this folder's scope, or the global
 one with -g, in place of one there. The value is read from the terminal and
 shown as stars; a pasted one may span lines. Enter saves, Ctrl+U clears, Ctrl+C
-cancels. It reaches security on its stdin, which takes up to about 4 KB, 2 KB
-with line breaks.
+cancels.
 ",
   ),
   (

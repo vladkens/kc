@@ -1,8 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/kc
 //! kc: secrets in the macOS Keychain per project folder, run into commands as environment
-//! variables. The Keychain is reached through `security` (`keychain.rs`), a key's scope is a
-//! folder or global (`scope.rs`), `.env` files hold `kc://` references (`dotenv.rs`), and `set`
-//! reads a value masked (`prompt.rs`).
+//! variables. The Keychain is reached through Security.framework (`keychain.rs`), a key's scope
+//! is a folder or global (`scope.rs`), `.env` files hold `kc://` references (`dotenv.rs`), and
+//! `set` reads a value masked (`prompt.rs`).
 
 mod args;
 mod dotenv;
