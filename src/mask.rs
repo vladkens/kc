@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
-use std::{mem, thread};
+use std::{mem, ptr, thread};
 
 /// Values shorter than this stay as they are: masking them would garble the output.
 const MIN: usize = 4;
@@ -54,10 +54,14 @@ pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<E
     TTY.store(x.into_raw_fd(), Ordering::Relaxed);
   }
 
-  let forward = forward as extern "C" fn(i32) as libc::sighandler_t;
   // SAFETY: set after the spawn, so the command keeps the default handlers; forward only kills.
-  for x in SIGNALS {
-    unsafe { libc::signal(x, forward) };
+  unsafe {
+    let mut act: libc::sigaction = mem::zeroed();
+    act.sa_sigaction = forward as extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) as _;
+    act.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+    for x in SIGNALS {
+      libc::sigaction(x, &act, ptr::null_mut());
+    }
   }
 
   let out = child.stdout.take().map(|x| PipeReader::from(OwnedFd::from(x))).or(shared);
@@ -100,11 +104,14 @@ pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<E
 }
 
 /// Passes a signal on to the command, but Ctrl+C or Ctrl+\ when the terminal sent it to both.
-extern "C" fn forward(signal: i32) {
+extern "C" fn forward(signal: i32, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
   let keys = matches!(signal, libc::SIGINT | libc::SIGQUIT);
-  // SAFETY: kill, tcgetpgrp and getpgrp take plain integers and are async-signal-safe.
+  // SAFETY: info is the kernel's; the calls take plain integers and only ask the kernel.
   unsafe {
-    if !keys || libc::tcgetpgrp(TTY.load(Ordering::Relaxed)) != libc::getpgrp() {
+    // A terminal's key comes from its side, another session (checked: si_pid, si_code 0 as kill).
+    let foreground = libc::tcgetpgrp(TTY.load(Ordering::Relaxed)) == libc::getpgrp();
+    let terminal = keys && foreground && libc::getsid((*info).si_pid) != libc::getsid(0);
+    if !terminal {
       libc::kill(CHILD.load(Ordering::Relaxed), signal);
     }
   }
