@@ -6,7 +6,7 @@ Each fact has one source, which this file points to: what kc does is `readme.md`
 
 ## Scope
 
-- Host: macOS only. kc reaches the Keychain through Security.framework, with its own bindings in `keychain.rs`: an item it saves trusts its signature (Developer ID, identifier `com.vladkens.kc`), so a kc signed the same way reads without a prompt and any other program, `security` too, gets one. `security dump-keychain` lists the items, values unread. An item `security` saved (the Python kc) moves to kc when kc first reads it. kc has no crypto of its own.
+- Host: macOS only. kc reaches the Keychain through Security.framework, with its own bindings in `keychain.rs`: an item it saves trusts its signature (Developer ID, identifier `com.vladkens.kc`), so a kc signed the same way reads without a prompt and any other program, `security` too, gets one. `security dump-keychain` lists the items, values unread. An item `security` saved (the Python kc) moves to kc when a kc signed by a team first reads it; an unsigned build only reads it. kc has no crypto of its own.
 - An item is a generic password: service `kc:<NAME>`, account the scope (`~/<path>` or `global`), label `kc:<NAME> (<scope>)`. Never change this layout: the person's items are stored in it.
 - A value never shows up in a command line typed by a person or an agent, in a log or in a terminal: `kc get` refuses a terminal, `kc set` reads it masked.
 - Prefer a small own routine to a dependency. Change dependencies only with `cargo add` / `cargo remove` / `cargo upgrade`, never by hand.

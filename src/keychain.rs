@@ -43,9 +43,10 @@ pub fn find<'a>(name: &str, scopes: &'a [String], index: &Index) -> Option<&'a s
 
 pub fn read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   let mut value = copy(name, scope, false);
-  // An item without kc's creator code is one `security` saved: it moves to kc, asking nothing.
+  // An item without kc's creator code is one `security` saved: it moves to kc, asking nothing,
+  // when kc is signed by a team; an unsigned kc's items no later build could read.
   if matches!(value, Err(AUTH_FAILED)) && !marked(name, scope) {
-    return migrate(name, scope);
+    return if signed() { migrate(name, scope) } else { security_read(name, scope) };
   }
 
   // Another build of kc saved it: macOS asks the person.
@@ -134,6 +135,7 @@ const INVALID_OWNER_EDIT: i32 = -25244;
 /// kc's creator code on its items: `security` saves none.
 const CREATOR: u32 = u32::from_be_bytes(*b"kc  ");
 const UTF8: u32 = 0x0800_0100;
+const SIGNING_INFORMATION: u32 = 1 << 1;
 const SINT32: isize = 3;
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -143,6 +145,7 @@ unsafe extern "C" {
   static kCFBooleanTrue: Ref;
   fn CFDictionaryCreateMutable(alloc: Ref, size: isize, keys: *const u8, values: *const u8) -> Ref;
   fn CFDictionarySetValue(dict: Ref, key: Ref, value: Ref);
+  fn CFDictionaryGetValue(dict: Ref, key: Ref) -> Ref;
   fn CFDataCreate(alloc: Ref, bytes: *const u8, len: isize) -> Ref;
   fn CFDataGetBytePtr(data: Ref) -> *const u8;
   fn CFDataGetLength(data: Ref) -> isize;
@@ -162,11 +165,14 @@ unsafe extern "C" {
   static kSecAttrCreator: Ref;
   static kSecValueData: Ref;
   static kSecReturnData: Ref;
+  static kSecCodeInfoTeamIdentifier: Ref;
   fn SecItemAdd(attrs: Ref, result: *mut Ref) -> i32;
   fn SecItemCopyMatching(query: Ref, result: *mut Ref) -> i32;
   fn SecItemDelete(query: Ref) -> i32;
   fn SecKeychainSetUserInteractionAllowed(allowed: bool) -> i32;
   fn SecCopyErrorMessageString(status: i32, reserved: Ref) -> Ref;
+  fn SecCodeCopySelf(flags: u32, code: *mut Ref) -> i32;
+  fn SecCodeCopySigningInformation(code: Ref, flags: u32, info: *mut Ref) -> i32;
 }
 
 /// A CoreFoundation object, released when dropped.
@@ -281,6 +287,19 @@ fn add(name: &str, scope: &str, value: &[u8]) -> i32 {
   unsafe {
     let more = [(kSecAttrLabel, label.0), (kSecValueData, data.0), (kSecAttrCreator, creator.0)];
     SecItemAdd(item(name, scope, &more).0, ptr::null_mut())
+  }
+}
+
+/// Whether kc's signature names a team, so a later build signed the same way reads its items.
+fn signed() -> bool {
+  let (mut code, mut info) = (ptr::null(), ptr::null());
+  // SAFETY: objects the calls create, kc's to release; a lookup of Security's constant key.
+  unsafe {
+    let ok = SecCodeCopySelf(0, &mut code) == 0;
+    let code = Cf(code);
+    let ok = ok && SecCodeCopySigningInformation(code.0, SIGNING_INFORMATION, &mut info) == 0;
+    let info = Cf(info);
+    ok && !CFDictionaryGetValue(info.0, kSecCodeInfoTeamIdentifier).is_null()
   }
 }
 
@@ -442,6 +461,11 @@ mod tests {
   fn messages() {
     assert_eq!(message(INTERACTION_NOT_ALLOWED), "User interaction is not allowed.");
     assert_eq!(CREATOR, 0x6B63_2020);
+  }
+
+  #[test]
+  fn a_test_build_is_unsigned() {
+    assert!(!signed());
   }
 
   #[test]
