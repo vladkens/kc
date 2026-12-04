@@ -1,0 +1,33 @@
+# kc
+
+A macOS CLI that keeps secrets in the login Keychain, each in a scope: a project folder (a Git repo's main checkout, shared by its worktrees) or global; it prints, copies or runs them into a command's environment, so tokens live in no `.env` file, shell history or agent chat. Agents carry out each change end to end by following this file.
+
+Each fact has one source, which this file points to: what kc does is `readme.md` and `kc help`, dependencies `Cargo.toml`, checks the `Makefile`.
+
+## Scope
+
+- Host: macOS only. All Keychain access goes through `/usr/bin/security`: an item it creates trusts it, so kc reads without a prompt, and a rebuilt or updated kc needs no new grant. kc has no crypto of its own.
+- An item is a generic password: service `kc:<NAME>`, account the scope (`~/<path>` or `global`), label `kc:<NAME> (<scope>)`. Never change this layout: the person's items are stored in it.
+- A value never shows up in a command line typed by a person or an agent, in a log or in a terminal: `kc get` refuses a terminal, `kc set` reads it masked.
+- Prefer a small own routine to a dependency. Change dependencies only with `cargo add` / `cargo remove` / `cargo upgrade`, never by hand.
+
+## Code
+
+- Start every `.rs` file with the line `// Copyright (c) vladkens | MIT License | https://github.com/vladkens/kc`, then a `//!` doc whose first sentence says what the file does.
+- Comment only what the code can't say: platform quirks, measured numbers, ordering that matters. Write code that reads like the code around it. Code taken from another project names it in the file's header (project, licence, link to the file).
+- Every `unsafe` block has a `// SAFETY:` line.
+
+## Tests
+
+- `make check` (format; clippy with warnings denied; rust-lint's rules) and `make test` run before every commit.
+- Unit-test what breaks silently: the arguments, the scopes, `.env` parsing and rewriting, the parsing of `security`'s output, the prompt's keys. Unit tests never touch the Keychain.
+- The proof of a change to the Keychain or the prompt is the binary on this Mac: throwaway names in a scratch folder's scope, removed after.
+
+## Workflow
+
+- Every change reaches `main` through a pull request from a `feat/<name>` branch; the person reviews and squash-merges it.
+- Before committing, run `make check` and `make test`. `make prepare` rewrites files: not a check.
+- Make each commit one meaningful change a person can check: one short lowercase line, no body, docs updated in the same commit.
+- Ask the person only when what kc does must change, a dependency is needed, or the request is ambiguous. Otherwise decide and say so in your report.
+- CI runners are `macos-latest` and the like, never pinned.
+- Keep docs to `readme.md`, `kc help`, the rustdoc and `AGENTS.md`. No progress journals, run logs or disclaimer paragraphs.

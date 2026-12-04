@@ -1,0 +1,17 @@
+[package]
+name = "kc"
+version = "0.1.0"
+edition = "2024"
+description = "Secrets in the macOS Keychain per project folder, run into commands as environment variables instead of plain .env files."
+authors = ["vladkens"]
+license = "MIT"
+repository = "https://github.com/vladkens/kc"
+
+[profile.release]
+debug = "line-tables-only"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
