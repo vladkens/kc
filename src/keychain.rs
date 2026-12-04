@@ -1,11 +1,14 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/kc
-//! The keys in the login Keychain, through `/usr/bin/security`: an item it creates trusts it, so
-//! reading one asks nothing, whatever kc's own signature. A key is a generic password with the
-//! service `kc:<name>` and the account its scope.
+//! The keys in the login Keychain, through Security.framework: an item kc saves trusts kc's
+//! signature, so a kc signed the same way reads it without a prompt and other programs get one.
+//! A key is a generic password with the service `kc:<name>` and the account its scope.
+//! `/usr/bin/security` lists them, and moves over the items it saved for kc before.
 
 use std::collections::BTreeSet;
+use std::ffi::{CStr, c_void};
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
+use std::{ptr, slice};
 
 use crate::{bad, is_name};
 
@@ -38,6 +41,249 @@ pub fn find<'a>(name: &str, scopes: &'a [String], index: &Index) -> Option<&'a s
 }
 
 pub fn read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
+  let mut value = copy(name, scope, false);
+  // An item without kc's creator code is one `security` saved: it moves to kc, asking nothing.
+  if matches!(value, Err(AUTH_FAILED)) && !marked(name, scope) {
+    return migrate(name, scope);
+  }
+
+  // Another build of kc saved it, or the keychain is locked: macOS asks the person.
+  if matches!(value, Err(AUTH_FAILED | INTERACTION_NOT_ALLOWED)) {
+    value = copy(name, scope, true);
+  }
+
+  value.map_err(|x| failed("read", name, scope, x))
+}
+
+/// Saves `value` over one there; one kc can't read is replaced, so the new one is kc's own.
+pub fn store(name: &str, scope: &str, value: &[u8]) -> io::Result<()> {
+  let mut status = add(name, scope, value);
+  if status == DUPLICATE && copy(name, scope, false).is_ok() {
+    let data = Cf::data(value);
+    // SAFETY: two dictionaries of CF objects alive for the call.
+    status =
+      unsafe { SecItemUpdate(item(name, scope, &[]).0, Cf::dict(&[(kSecValueData, data.0)]).0) };
+  } else if status == DUPLICATE {
+    delete(name, scope)?;
+    status = add(name, scope, value);
+  }
+
+  match status {
+    0 => Ok(()),
+    x => Err(bad(format!("{} not saved: {}", label(name, scope), message(x)))),
+  }
+}
+
+pub fn delete(name: &str, scope: &str) -> io::Result<()> {
+  prompts(false);
+  // SAFETY: a dictionary of CF objects alive for the call.
+  match unsafe { SecItemDelete(item(name, scope, &[]).0) } {
+    0 => Ok(()),
+    INVALID_OWNER_EDIT => security_delete(name, scope),
+    x => Err(failed("delete", name, scope, x)),
+  }
+}
+
+/// Moves an item `security` saved to kc: read and deleted through it, then saved by kc.
+fn migrate(name: &str, scope: &str) -> io::Result<Vec<u8>> {
+  let value = security_read(name, scope)?;
+  security_delete(name, scope)?;
+  if add(name, scope, &value) != 0 {
+    let lost = format!("{} lost while moving it to kc, kc set it again", label(name, scope));
+    security_store(name, scope, &value).map_err(|_| bad(lost))?;
+  }
+
+  Ok(value)
+}
+
+fn failed(action: &str, name: &str, scope: &str, status: i32) -> io::Error {
+  match status {
+    ITEM_NOT_FOUND => bad(format!("no {}", label(name, scope))),
+    x => bad(format!("cannot {action} {}: {}", label(name, scope), message(x))),
+  }
+}
+
+// MARK: Security.framework
+
+type Ref = *const c_void;
+
+// https://developer.apple.com/documentation/security/security-framework-result-codes
+const ITEM_NOT_FOUND: i32 = -25300;
+const DUPLICATE: i32 = -25299;
+const AUTH_FAILED: i32 = -25293;
+const INTERACTION_NOT_ALLOWED: i32 = -25308;
+const INVALID_OWNER_EDIT: i32 = -25244;
+/// kc's creator code on its items: `security` saves none.
+const CREATOR: u32 = u32::from_be_bytes(*b"kc  ");
+const UTF8: u32 = 0x0800_0100;
+const SINT32: isize = 3;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+  static kCFTypeDictionaryKeyCallBacks: u8;
+  static kCFTypeDictionaryValueCallBacks: u8;
+  static kCFBooleanTrue: Ref;
+  fn CFDictionaryCreateMutable(alloc: Ref, size: isize, keys: *const u8, values: *const u8) -> Ref;
+  fn CFDictionarySetValue(dict: Ref, key: Ref, value: Ref);
+  fn CFDataCreate(alloc: Ref, bytes: *const u8, len: isize) -> Ref;
+  fn CFDataGetBytePtr(data: Ref) -> *const u8;
+  fn CFDataGetLength(data: Ref) -> isize;
+  fn CFNumberCreate(alloc: Ref, kind: isize, value: *const c_void) -> Ref;
+  fn CFStringCreateWithBytes(alloc: Ref, x: *const u8, len: isize, enc: u32, bom: bool) -> Ref;
+  fn CFStringGetCString(x: Ref, buf: *mut u8, size: isize, enc: u32) -> u8;
+  fn CFRelease(x: Ref);
+}
+
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+  static kSecClass: Ref;
+  static kSecClassGenericPassword: Ref;
+  static kSecAttrService: Ref;
+  static kSecAttrAccount: Ref;
+  static kSecAttrLabel: Ref;
+  static kSecAttrCreator: Ref;
+  static kSecValueData: Ref;
+  static kSecReturnData: Ref;
+  fn SecItemAdd(attrs: Ref, result: *mut Ref) -> i32;
+  fn SecItemCopyMatching(query: Ref, result: *mut Ref) -> i32;
+  fn SecItemUpdate(query: Ref, attrs: Ref) -> i32;
+  fn SecItemDelete(query: Ref) -> i32;
+  fn SecKeychainSetUserInteractionAllowed(allowed: bool) -> i32;
+  fn SecCopyErrorMessageString(status: i32, reserved: Ref) -> Ref;
+}
+
+/// A CoreFoundation object, released when dropped.
+struct Cf(Ref);
+
+impl Drop for Cf {
+  fn drop(&mut self) {
+    if !self.0.is_null() {
+      // SAFETY: an object kc created or was handed, so kc's to release.
+      unsafe { CFRelease(self.0) };
+    }
+  }
+}
+
+impl Cf {
+  fn string(x: &str) -> Self {
+    // SAFETY: the bytes of a str, copied by the call.
+    Self(unsafe { CFStringCreateWithBytes(ptr::null(), x.as_ptr(), x.len() as isize, UTF8, false) })
+  }
+
+  fn data(x: &[u8]) -> Self {
+    // SAFETY: the bytes of a slice, copied by the call.
+    Self(unsafe { CFDataCreate(ptr::null(), x.as_ptr(), x.len() as isize) })
+  }
+
+  fn number(x: u32) -> Self {
+    // SAFETY: a 32-bit number, copied by the call.
+    Self(unsafe { CFNumberCreate(ptr::null(), SINT32, (&raw const x).cast()) })
+  }
+
+  /// A dictionary that retains its keys and values.
+  fn dict(pairs: &[(Ref, Ref)]) -> Self {
+    // SAFETY: CoreFoundation's own callbacks; pairs of live CF objects, retained by the dictionary.
+    unsafe {
+      let keys = &raw const kCFTypeDictionaryKeyCallBacks;
+      let dict = Self(CFDictionaryCreateMutable(
+        ptr::null(),
+        0,
+        keys,
+        &raw const kCFTypeDictionaryValueCallBacks,
+      ));
+      for (key, value) in pairs {
+        CFDictionarySetValue(dict.0, *key, *value);
+      }
+
+      dict
+    }
+  }
+}
+
+/// The query for the item of `name` in `scope`, with `more` pairs.
+fn item(name: &str, scope: &str, more: &[(Ref, Ref)]) -> Cf {
+  let (service, account) = (Cf::string(&format!("kc:{name}")), Cf::string(scope));
+  // SAFETY: Security's constant keys and values, read as the pointers they are.
+  let base = unsafe {
+    [
+      (kSecClass, kSecClassGenericPassword),
+      (kSecAttrService, service.0),
+      (kSecAttrAccount, account.0),
+    ]
+  };
+
+  Cf::dict(&[&base[..], more].concat())
+}
+
+/// Lets macOS ask the person for a call that needs it, or makes the call fail instead.
+fn prompts(allowed: bool) {
+  // SAFETY: takes a flag.
+  unsafe { SecKeychainSetUserInteractionAllowed(allowed) };
+}
+
+/// An item's value, or the status of a call that couldn't read it.
+fn copy(name: &str, scope: &str, ask: bool) -> Result<Vec<u8>, i32> {
+  prompts(ask);
+  // SAFETY: Security's constants; the data the call returns is kc's to release.
+  let (status, data) = unsafe {
+    let query = item(name, scope, &[(kSecReturnData, kCFBooleanTrue)]);
+    let mut data = ptr::null();
+    (SecItemCopyMatching(query.0, &mut data), Cf(data))
+  };
+
+  prompts(false);
+  if status != 0 {
+    return Err(status);
+  }
+
+  // SAFETY: a CFData the call returned, alive here.
+  let len = unsafe { CFDataGetLength(data.0) } as usize;
+  if len == 0 {
+    return Ok(vec![]);
+  }
+
+  // SAFETY: the bytes the CFData holds, while it lives; an empty one may have no pointer.
+  Ok(unsafe { slice::from_raw_parts(CFDataGetBytePtr(data.0), len) }.to_vec())
+}
+
+/// Whether the item has kc's creator code; reading attributes asks nothing.
+fn marked(name: &str, scope: &str) -> bool {
+  let creator = Cf::number(CREATOR);
+  // SAFETY: Security's constant key; a query of CF objects, with no result asked for.
+  unsafe {
+    SecItemCopyMatching(item(name, scope, &[(kSecAttrCreator, creator.0)]).0, ptr::null_mut()) == 0
+  }
+}
+
+/// Saves a new item, which trusts kc's signature.
+fn add(name: &str, scope: &str, value: &[u8]) -> i32 {
+  let (label, data, creator) =
+    (Cf::string(&label(name, scope)), Cf::data(value), Cf::number(CREATOR));
+  prompts(false);
+  // SAFETY: Security's constant keys; a dictionary of CF objects alive for the call.
+  unsafe {
+    let more = [(kSecAttrLabel, label.0), (kSecValueData, data.0), (kSecAttrCreator, creator.0)];
+    SecItemAdd(item(name, scope, &more).0, ptr::null_mut())
+  }
+}
+
+/// Security's message for a status, as `User interaction is not allowed.`
+fn message(status: i32) -> String {
+  let mut buf = [0u8; 256];
+  // SAFETY: a CFString the call creates, written into a buffer of the size given.
+  let ok = unsafe {
+    let x = Cf(SecCopyErrorMessageString(status, ptr::null()));
+    !x.0.is_null() && CFStringGetCString(x.0, buf.as_mut_ptr(), buf.len() as isize, UTF8) != 0
+  };
+
+  let x = CStr::from_bytes_until_nul(&buf).ok().filter(|_| ok);
+  x.map_or(format!("error {status}"), |x| x.to_string_lossy().into_owned())
+}
+
+// MARK: security
+
+/// Reads an item `security` saved, which trusts it.
+fn security_read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   let service = format!("kc:{name}");
   let args = ["find-generic-password", "-a", scope, "-s", &service, "-g"];
   let out = Command::new(SECURITY).args(args).output()?;
@@ -51,10 +297,10 @@ pub fn read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   value.ok_or_else(|| bad(format!("cannot read {}", label(name, scope))))
 }
 
-/// Saves `value` over one there, on security's stdin: an argument would show in `ps`.
-pub fn store(name: &str, scope: &str, value: &[u8]) -> io::Result<()> {
+/// Saves an item through `security`, on its stdin: an argument would show in `ps`.
+fn security_store(name: &str, scope: &str, value: &[u8]) -> io::Result<()> {
   let (service, label) = (format!("kc:{name}"), label(name, scope));
-  let args = ["add-generic-password", "-U", "-a", scope, "-s", &service, "-l", &label];
+  let args = ["add-generic-password", "-a", scope, "-s", &service, "-l", &label];
   let mut line = args.iter().map(|x| quote(x.as_bytes())).collect::<Vec<_>>().join(&b' ');
   // A line can't hold a line break, so such a value goes in hex.
   if value.iter().any(|x| matches!(x, b'\n' | b'\r' | 0)) {
@@ -85,7 +331,8 @@ pub fn store(name: &str, scope: &str, value: &[u8]) -> io::Result<()> {
   Ok(())
 }
 
-pub fn delete(name: &str, scope: &str) -> io::Result<()> {
+/// Deletes an item `security` saved, which only it may delete.
+fn security_delete(name: &str, scope: &str) -> io::Result<()> {
   let service = format!("kc:{name}");
   let args = ["delete-generic-password", "-a", scope, "-s", &service];
   match Command::new(SECURITY).args(args).output()?.status.code() {
@@ -169,6 +416,12 @@ mod tests {
     assert_eq!(blob(b""), Some(vec![]));
     assert_eq!(blob(b"<NULL>"), None);
     assert_eq!(blob(b"0xABC"), None);
+  }
+
+  #[test]
+  fn messages() {
+    assert_eq!(message(INTERACTION_NOT_ALLOWED), "User interaction is not allowed.");
+    assert_eq!(CREATOR, 0x6B63_2020);
   }
 
   #[test]
