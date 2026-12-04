@@ -5,11 +5,12 @@ use std::cell::Cell;
 use std::cmp::Reverse;
 use std::fs::File;
 use std::io::{self, IsTerminal, PipeReader, Read, Write};
-use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Duration;
+use std::{mem, thread};
 
 /// Values shorter than this stay as they are: masking them would garble the output.
 const MIN: usize = 4;
@@ -86,13 +87,13 @@ pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<E
   }
 
   // Waited for unreaped, so its ID can't go to another process while forward may still use it.
-  // SAFETY: waitid only writes to info; the default handlers are restored once it has ended.
-  unsafe {
-    let mut info = mem::zeroed();
-    libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT);
-    for x in SIGNALS {
-      libc::signal(x, libc::SIG_DFL);
-    }
+  while !exited(pid, true) {
+    thread::sleep(Duration::from_millis(IDLE as u64));
+  }
+
+  // SAFETY: the command has ended, so no signal is passed on any more.
+  for x in SIGNALS {
+    unsafe { libc::signal(x, libc::SIG_DFL) };
   }
 
   child.wait()
@@ -120,21 +121,29 @@ fn one_file() -> bool {
   out.is_some() && out == id(io::stderr().as_fd())
 }
 
-/// Whether the command `pid` has exited, left unreaped.
-fn exited(pid: i32) -> bool {
+/// Whether the command `pid` has exited, left unreaped; waits for it to change if `block`.
+fn exited(pid: i32, block: bool) -> bool {
+  let flags = libc::WEXITED | libc::WNOWAIT | if block { 0 } else { libc::WNOHANG };
   // SAFETY: waitid only writes to info.
-  unsafe {
+  let info = unsafe {
     let mut info: libc::siginfo_t = mem::zeroed();
-    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-    libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) == 0 && info.si_pid == pid
-  }
+    let done = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) == 0;
+    if !done || info.si_pid != pid {
+      return false;
+    }
+
+    info
+  };
+
+  // macOS's waitid answers WEXITED for a stopped command too (seen here, go#19314).
+  matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
 }
 
 /// Passes the streams on till they close; true once the command `pid` exited, with them drained.
 fn pump(mask: &Mask, streams: &mut Vec<Stream>, pid: Option<i32>) -> bool {
   let mut chunk = [0; 8192];
   while !streams.is_empty() {
-    let ended = pid.is_some_and(exited);
+    let ended = pid.is_some_and(|x| exited(x, false));
     let held = streams.iter().any(Stream::short);
     let wait = match (pid, ended) {
       (_, true) => 0,
