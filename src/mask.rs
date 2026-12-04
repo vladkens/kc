@@ -66,8 +66,8 @@ pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<E
 
   let out = child.stdout.take().map(|x| PipeReader::from(OwnedFd::from(x))).or(shared);
   let err = child.stderr.take().map(|x| PipeReader::from(OwnedFd::from(x)));
-  let out = out.map(|x| Stream { from: x, to: Box::new(io::stdout()), held: vec![], sent: 0 });
-  let err = err.map(|x| Stream { from: x, to: Box::new(io::stderr()), held: vec![], sent: 0 });
+  let out = out.map(|x| Stream::new(x, 1));
+  let err = err.map(|x| Stream::new(x, 2));
   let mut streams: Vec<Stream> = out.into_iter().chain(err).collect();
   let mask = Mask::new(values);
 
@@ -79,6 +79,14 @@ pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<E
         unsafe { libc::signal(x, libc::SIG_IGN) };
       }
 
+      // It keeps only the outputs it writes, so no one waits on it for the others or for stdin.
+      if let Ok(null) = File::options().read(true).write(true).open("/dev/null") {
+        for fd in [0, 1, 2].into_iter().filter(|x| !streams.iter().any(|s| s.fd == *x)) {
+          unsafe { libc::dup2(null.as_raw_fd(), fd) };
+        }
+      }
+
+      unsafe { libc::close(TTY.load(Ordering::Relaxed)) };
       pump(&mask, &mut streams, None);
       unsafe { libc::_exit(0) };
     }
@@ -180,9 +188,10 @@ fn pump(mask: &Mask, streams: &mut Vec<Stream>, pid: Option<i32>) -> bool {
   false
 }
 
-/// A pipe from the command and where its output goes.
+/// A pipe from the command and where its output goes: kc's stdout or stderr.
 struct Stream {
   from: PipeReader,
+  fd: i32,
   to: Box<dyn Write>,
   /// What's held back as it may begin a value cut by a read.
   held: Vec<u8>,
@@ -191,6 +200,11 @@ struct Stream {
 }
 
 impl Stream {
+  fn new(from: PipeReader, fd: i32) -> Stream {
+    let to: Box<dyn Write> = if fd == 1 { Box::new(io::stdout()) } else { Box::new(io::stderr()) };
+    Stream { from, fd, to, held: vec![], sent: 0 }
+  }
+
   /// Whether what's held back and not let out is too short to tell a key from a prompt's end.
   fn short(&self) -> bool {
     self.sent < self.held.len() && self.held.len() < MIN
