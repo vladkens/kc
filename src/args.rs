@@ -50,12 +50,19 @@ const COMMANDS: &[(&str, &str)] = &[
   (
     "set",
     "\
-Usage: kc set <name> [-g]
+Usage: kc set <name> [-g] [--touch-id]
 
 Prompt for a value and save it as <name> in this folder's scope, or the global
 one with -g, in place of one there. The value is read from the terminal and
 shown as stars; a pasted one may span lines. Enter saves, Ctrl+U clears, Ctrl+C
 cancels.
+
+--touch-id: kc get, copy and run ask for Touch ID, or the login password, before
+they read the key, once a call for all such keys; over ssh, on the Mac's own
+screen. kc run sets such a key only when it is named or referenced, like a
+global one. The asking is kc's own, as macOS gates no command-line tool's keys:
+kc 0.1.0, older than the flag, reads the key without asking. kc set without the
+flag saves the key as an ordinary one.
 ",
   ),
   (
@@ -110,7 +117,7 @@ Usage: kc run [<name>...] [--env-file <file>] [--no-mask] -- <cmd> [<arg>...]
 
 Run a command with keys in its environment, each as a variable of its name:
 - every key of this folder's and its parents' scopes, not the global one, whose
-  variable isn't set already;
+  variable isn't set already, but a key saved with --touch-id (kc help set);
 - each <name>, found as kc get finds it;
 - each variable whose value is kc://<name>, or kc:// for its own name, in the
   environment or in the env file (.env, if there is one).
@@ -139,7 +146,7 @@ already in this scope or twice in the file (kc rm a key to import it).
 pub enum Cmd {
   Help(Option<String>),
   Version,
-  Set { name: String, global: bool },
+  Set { name: String, global: bool, touch_id: bool },
   Gen { name: String, length: usize, global: bool },
   Get { name: String, global: bool },
   Copy { name: String, global: bool },
@@ -177,7 +184,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> io::Result<Cmd> {
   }
 
   let flags: &[&str] = match cmd.as_str() {
-    "set" | "gen" | "get" | "copy" | "rm" => &["-g"],
+    "set" => &["-g", "--touch-id"],
+    "gen" | "get" | "copy" | "rm" => &["-g"],
     "ls" => &["-a", "--all"],
     "run" => &["--env-file", "--no-mask"],
     "import" => &[],
@@ -230,7 +238,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> io::Result<Cmd> {
       at_most(1)?;
       let name = name(pos.first())?;
       match cmd.as_str() {
-        "set" => Cmd::Set { name, global },
+        "set" => Cmd::Set { name, global, touch_id: set.iter().any(|x| x == "--touch-id") },
         "get" => Cmd::Get { name, global },
         "copy" => Cmd::Copy { name, global },
         _ => Cmd::Rm { name, global },
@@ -292,8 +300,10 @@ mod tests {
     assert_eq!(args("set --help").unwrap(), Cmd::Help(Some("set".into())));
     assert_eq!(args("--version").unwrap(), Cmd::Version);
 
-    assert_eq!(args("set HF_TOKEN").unwrap(), Cmd::Set { name: name(), global: false });
-    assert_eq!(args("set -g HF_TOKEN").unwrap(), Cmd::Set { name: name(), global: true });
+    let set = |global, touch_id| Cmd::Set { name: name(), global, touch_id };
+    assert_eq!(args("set HF_TOKEN").unwrap(), set(false, false));
+    assert_eq!(args("set -g HF_TOKEN").unwrap(), set(true, false));
+    assert_eq!(args("set --touch-id HF_TOKEN -g").unwrap(), set(true, true));
     assert_eq!(args("get HF_TOKEN -g").unwrap(), Cmd::Get { name: name(), global: true });
     assert_eq!(args("copy HF_TOKEN").unwrap(), Cmd::Copy { name: name(), global: false });
     assert_eq!(args("rm HF_TOKEN").unwrap(), Cmd::Rm { name: name(), global: false });
@@ -333,6 +343,8 @@ mod tests {
       "set a-b",
       "set A B",
       "set A -x",
+      "set A --touch-id=1",
+      "get A --touch-id",
       "ls -g",
       "gen A 0",
       "gen A x",

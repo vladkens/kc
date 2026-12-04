@@ -28,6 +28,7 @@ kc run -- hf whoami    # hf gets HF_TOKEN in its environment
 - 🤖 **Masked in pipes and logs**: a printed key shows as `<kc:NAME>`; `--no-mask` for data
 - ⌨️ A masked prompt with stars; pastes of a few KB work, line breaks too (private keys)
 - 🎲 `kc gen` saves a random value and copies it
+- 👆 `kc set --touch-id`: kc asks for Touch ID before it reads the key, as for a certificate
 - 🪶 One small signed binary: the Keychain gives keys to kc alone, other apps ask you first
 
 Requires macOS.
@@ -60,7 +61,7 @@ kc import                        # .env's values into the Keychain
 
 ## 🔑 Scopes
 
-A key saved here belongs to this folder or, in a Git repo, to its main checkout, which its worktrees share. `kc get`, `copy` and `run` look for it from the current folder up to `/`, then in the global scope, and the nearest wins. `kc run` sets every key of the folder scopes by itself; a global key only when it is named or referenced in `.env`:
+A key saved here belongs to this folder or, in a Git repo, to its main checkout, which its worktrees share. `kc get`, `copy` and `run` look for it from the current folder up to `/`, then in the global scope, and the nearest wins. `kc run` sets every key of the folder scopes by itself; a global key, or one saved with `--touch-id`, only when it is named or referenced in `.env`:
 
 ```sh
 DATABASE_URL=postgres://localhost/app
