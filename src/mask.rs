@@ -3,51 +3,99 @@
 //! command that prints a key doesn't put it in an agent's chat or a log.
 
 use std::cmp::Reverse;
-use std::io::{self, IsTerminal, Read, Write};
+use std::fs::File;
+use std::io::{self, IsTerminal, PipeReader, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::thread;
+use std::{mem, thread};
 
 /// Values shorter than this stay as they are: masking them would garble the output.
 const MIN: usize = 4;
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
+static TTY: AtomicI32 = AtomicI32::new(-1);
+const SIGNALS: [i32; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP];
 
 /// Runs `command` with its stdout and stderr, those that aren't a terminal, passed on through kc
 /// with each value replaced by `<kc:NAME>`.
-pub fn run(command: &mut Command, values: Vec<(String, Vec<u8>)>) -> io::Result<ExitStatus> {
+pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<ExitStatus> {
   let pipe = |tty: bool| if tty { Stdio::inherit() } else { Stdio::piped() };
   command.stdout(pipe(io::stdout().is_terminal())).stderr(pipe(io::stderr().is_terminal()));
+
+  // Under 2>&1 one pipe takes both streams, so their lines keep the command's order.
+  let mut shared = None;
+  if one_file() {
+    let (reader, writer) = io::pipe()?;
+    command.stdout(writer.try_clone()?).stderr(writer);
+    shared = Some(reader);
+  }
+
   let mut child = command.spawn()?;
+  drop(command);
 
   // Ctrl+C reaches the command from the terminal; kc stays to pass on the rest of its output.
   CHILD.store(child.id() as i32, Ordering::Relaxed);
-  let forward = forward as extern "C" fn(i32) as libc::sighandler_t;
-  // SAFETY: set after the spawn, so the command keeps the default handlers; forward only kills.
-  unsafe {
-    libc::signal(libc::SIGINT, libc::SIG_IGN);
-    libc::signal(libc::SIGQUIT, libc::SIG_IGN);
-    libc::signal(libc::SIGTERM, forward);
-    libc::signal(libc::SIGHUP, forward);
+  if let Ok(x) = File::open("/dev/tty") {
+    TTY.store(x.into_raw_fd(), Ordering::Relaxed);
   }
 
-  let mask = Mask::new(values);
-  thread::scope(|s| {
-    if let Some(x) = child.stdout.take() {
-      s.spawn(|| mask.copy(x, io::stdout()));
-    }
+  let forward = forward as extern "C" fn(i32) as libc::sighandler_t;
+  // SAFETY: set after the spawn, so the command keeps the default handlers; forward only kills.
+  for x in SIGNALS {
+    unsafe { libc::signal(x, forward) };
+  }
 
-    if let Some(x) = child.stderr.take() {
-      s.spawn(|| mask.copy(x, io::stderr()));
-    }
+  let out = child.stdout.take().map(|x| PipeReader::from(OwnedFd::from(x))).or(shared);
+  let err = child.stderr.take().map(|x| PipeReader::from(OwnedFd::from(x)));
+  let mask = Mask::new(values);
+  let copied = thread::scope(|s| {
+    let out = out.map(|x| s.spawn(|| mask.copy(x, io::stdout())));
+    let err = err.map(|x| s.spawn(|| mask.copy(x, io::stderr())));
+    [out, err].into_iter().flatten().map(|x| x.join().expect("copy panicked")).collect::<Vec<_>>()
   });
+
+  // A closed pipe, as `| head` closes it, ends the command by SIGPIPE, as it would without kc.
+  for e in copied.into_iter().filter_map(Result::err) {
+    if e.kind() != io::ErrorKind::BrokenPipe {
+      let _ = writeln!(io::stderr(), "kc: cannot pass on the output: {e}");
+    }
+  }
+
+  // Waited for unreaped, so its ID can't go to another process while forward may still use it.
+  // SAFETY: waitid only writes to info; the default handlers are restored once it has ended.
+  unsafe {
+    let mut info = mem::zeroed();
+    libc::waitid(libc::P_PID, child.id(), &mut info, libc::WEXITED | libc::WNOWAIT);
+    for x in SIGNALS {
+      libc::signal(x, libc::SIG_DFL);
+    }
+  }
 
   child.wait()
 }
 
+/// Passes a signal on to the command, but Ctrl+C or Ctrl+\ when the terminal sent it to both.
 extern "C" fn forward(signal: i32) {
-  // SAFETY: kill takes plain integers and is async-signal-safe.
-  unsafe { libc::kill(CHILD.load(Ordering::Relaxed), signal) };
+  let keys = matches!(signal, libc::SIGINT | libc::SIGQUIT);
+  // SAFETY: kill, tcgetpgrp and getpgrp take plain integers and are async-signal-safe.
+  unsafe {
+    if !keys || libc::tcgetpgrp(TTY.load(Ordering::Relaxed)) != libc::getpgrp() {
+      libc::kill(CHILD.load(Ordering::Relaxed), signal);
+    }
+  }
+}
+
+/// Whether stdout and stderr are one file, as under `2>&1`.
+fn one_file() -> bool {
+  let id = |x: BorrowedFd| -> Option<(u64, u64)> {
+    let x = File::from(x.try_clone_to_owned().ok()?).metadata().ok()?;
+    Some((x.dev(), x.ino()))
+  };
+
+  let out = id(io::stdout().as_fd());
+  out.is_some() && out == id(io::stderr().as_fd())
 }
 
 /// The values to mask with what replaces each, the longest first, so it wins over one inside it.

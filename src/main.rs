@@ -208,12 +208,20 @@ fn run(names: &[String], env_file: Option<&str>, cmd: &[String]) -> io::Result<E
   }
 
   let values = found.iter().map(|(key, x)| (key.clone(), values[x].clone())).collect();
-  let status = match mask::run(&mut command, values) {
+  let status = match mask::run(command, values) {
     Ok(x) => x,
     Err(e) => return Ok(cannot_run(&cmd[0], e)),
   };
 
-  // A command ended by a signal exits as a shell has it: 128 + the signal.
+  // A command ended by a signal ends kc by it too, as with exec, so a shell loop stops on Ctrl+C.
+  if let Some(x) = status.signal() {
+    // SAFETY: the signal's default action, which ends kc; 128 + the signal if it doesn't.
+    unsafe {
+      libc::signal(x, libc::SIG_DFL);
+      libc::raise(x);
+    }
+  }
+
   let code = status.code().or(status.signal().map(|x| 128 + x)).unwrap_or(1);
   Ok(ExitCode::from(code.clamp(0, 255) as u8))
 }

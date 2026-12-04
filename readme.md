@@ -10,7 +10,7 @@
 
 </div>
 
-kc keeps API tokens and keys in your Mac's login Keychain instead of plain `.env` files, each saved for a project folder or for every folder, and runs commands with them as environment variables. No secret sits in a file or your shell history, and a command that prints one shows `<kc:NAME>` to a pipe, a log or a coding agent.
+kc keeps API tokens and keys in your Mac's login Keychain instead of plain `.env` files, each saved for a project folder or for every folder, and runs commands with them as environment variables. No secret sits in a file or your shell history, and a command that prints one shows `<kc:NAME>` when its output goes to a pipe or a file, not a terminal.
 
 ```sh
 brew install vladkens/tap/kc
@@ -25,7 +25,7 @@ kc run -- hf whoami    # hf gets HF_TOKEN in its environment
 - 🌍 Global keys for every folder (`-g`); a folder's own key of the same name wins
 - 🚀 **`kc run`** puts keys in a command's environment; `.env` files keep `kc://` references
 - 📥 `kc import` moves a `.env` file's values into the Keychain and rewrites the file
-- 🤖 **Masked for agents**: a key a command prints shows as `<kc:NAME>` in a pipe or a log
+- 🤖 **Masked in pipes and logs**: a key a command prints shows as `<kc:NAME>`
 - ⌨️ A masked prompt with stars; pastes of a few KB work, line breaks too (private keys)
 - 🎲 `kc gen` saves a random value and copies it
 - 🪶 One small Rust binary using Apple's `security`: no Keychain prompts after updates
