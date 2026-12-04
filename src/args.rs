@@ -1,0 +1,344 @@
+// Copyright (c) vladkens | MIT License | https://github.com/vladkens/kc
+//! The command line: kc's commands and their arguments, parsed by hand, and the help.
+
+use std::io;
+
+use crate::{bad, is_name};
+
+/// `kc help`: the commands, a line each; a command's details are in `COMMANDS`.
+pub const HELP: &str = concat!(
+  "kc ",
+  env!("CARGO_PKG_VERSION"),
+  ": secrets in the macOS Keychain, per project folder
+
+Usage: kc <command> [args]
+
+Commands:
+  set <name>              prompt for a value and save it
+  gen <name> [length]     save a random value and copy it
+  get <name>              write a value to a pipe, never to a terminal
+  copy <name>             copy a value to the clipboard
+  rm <name>               delete a key
+  ls                      the keys visible here
+  run [name...] -- <cmd>  run a command with the keys in its environment
+  import [file]           move a .env file's values into the Keychain
+
+A key is saved in this folder's scope, a Git repo's main checkout in a repo,
+and found from here up to /, then in the global scope; -g: the global scope.
+Details: kc help <command>
+Docs: ",
+  env!("CARGO_PKG_REPOSITORY"),
+  "\n"
+);
+
+/// Each command's help, for `kc help <command>` and `kc <command> --help`.
+const COMMANDS: &[(&str, &str)] = &[
+  (
+    "set",
+    "\
+Usage: kc set <name> [-g]
+
+Prompt for a value and save it as <name> in this folder's scope, or the global
+one with -g, in place of one there. The value is read from the terminal and
+shown as stars; a pasted one may span lines. Enter saves, Ctrl+U clears, Ctrl+C
+cancels. It reaches security on its stdin, which takes up to about 4 KB, 2 KB
+with line breaks.
+",
+  ),
+  (
+    "gen",
+    "\
+Usage: kc gen <name> [length] [-g]
+
+Save a random value of letters and digits, 32 long by default, as <name> in
+this folder's scope, or the global one with -g, and copy it to the clipboard.
+Fails if <name> is there already: kc rm it first.
+",
+  ),
+  (
+    "get",
+    "\
+Usage: kc get <name> [-g]
+
+Write the value of <name> to stdout as it is, without a newline; refused when
+stdout is a terminal. It is found from this folder up to /, then in the global
+scope; -g: only in the global scope.
+",
+  ),
+  (
+    "copy",
+    "\
+Usage: kc copy <name> [-g]
+
+Copy the value of <name> to the clipboard, found as kc get finds it.
+",
+  ),
+  (
+    "rm",
+    "\
+Usage: kc rm <name> [-g]
+
+Delete <name> from this folder's scope, or the global one with -g.
+",
+  ),
+  (
+    "ls",
+    "\
+Usage: kc ls [-a]
+
+The keys visible here and their scopes: this folder's, its parents' and the
+global one; -a: in every scope.
+",
+  ),
+  (
+    "run",
+    "\
+Usage: kc run [<name>...] [--env-file <file>] -- <cmd> [<arg>...]
+
+Run a command with keys in its environment, each as a variable of its name:
+- every key of this folder's and its parents' scopes, not the global one, whose
+  variable isn't set already;
+- each <name>, found as kc get finds it;
+- each variable whose value is kc://<name>, or kc:// for its own name, in the
+  environment or in the env file (.env, if there is one).
+Fails before running the command if a key isn't found.
+",
+  ),
+  (
+    "import",
+    "\
+Usage: kc import [<file>]
+
+Move the values of a .env file (.env by default) into the Keychain, in this
+folder's scope: each KEY=value is saved as KEY and becomes KEY=kc://KEY in the
+file, for kc run. Empty and kc:// values stay. Listed as skipped and left in
+the file: values with line breaks, escapes or $ (they would change), and keys
+already in this scope or twice in the file (kc rm a key to import it).
+",
+  ),
+];
+
+#[derive(Debug, PartialEq)]
+pub enum Cmd {
+  Help(Option<String>),
+  Version,
+  Set { name: String, global: bool },
+  Gen { name: String, length: usize, global: bool },
+  Get { name: String, global: bool },
+  Copy { name: String, global: bool },
+  Rm { name: String, global: bool },
+  Ls { all: bool },
+  Run { names: Vec<String>, env_file: Option<String>, cmd: Vec<String> },
+  Import { file: String },
+}
+
+pub fn help(cmd: Option<&str>) -> &'static str {
+  COMMANDS.iter().find(|(x, _)| Some(*x) == cmd).map_or(HELP, |(_, x)| x)
+}
+
+pub fn parse(args: impl IntoIterator<Item = String>) -> io::Result<Cmd> {
+  let mut args = args.into_iter();
+  let Some(cmd) = args.next() else { return Ok(Cmd::Help(None)) };
+  let mut rest: Vec<String> = args.collect();
+
+  match cmd.as_str() {
+    "help" | "-h" | "--help" => {
+      let topic = rest.into_iter().next();
+      if let Some(x) = &topic
+        && !COMMANDS.iter().any(|(name, _)| name == x)
+      {
+        return Err(bad(format!("unknown command {x}: see kc help")));
+      }
+
+      return Ok(Cmd::Help(topic));
+    }
+    "version" | "-V" | "--version" => return Ok(Cmd::Version),
+    _ => {}
+  }
+
+  let flags: &[&str] = match cmd.as_str() {
+    "set" | "gen" | "get" | "copy" | "rm" => &["-g"],
+    "ls" => &["-a", "--all"],
+    "run" => &["--env-file"],
+    "import" => &[],
+    _ => return Err(bad(format!("unknown command {cmd}: see kc help"))),
+  };
+
+  let tail = match rest.iter().position(|x| x == "--") {
+    Some(i) if cmd == "run" => rest.split_off(i).split_off(1),
+    _ => Vec::new(),
+  };
+
+  let (mut set, mut pos, mut env_file) = (Vec::new(), Vec::new(), None);
+  let mut it = rest.into_iter();
+  while let Some(x) = it.next() {
+    let (flag, value) = match x.split_once('=') {
+      Some((flag, value)) if flag.starts_with("--") => (flag.to_string(), Some(value.to_string())),
+      _ => (x.clone(), None),
+    };
+
+    match flag.as_str() {
+      "-h" | "--help" => return Ok(Cmd::Help(Some(cmd))),
+      "--env-file" if flags.contains(&"--env-file") => {
+        let value = value.or_else(|| it.next());
+        env_file = Some(value.ok_or_else(|| bad(format!("{cmd}: --env-file: no file given")))?);
+      }
+      _ if flags.contains(&flag.as_str()) && value.is_none() => set.push(flag),
+      _ if x.starts_with('-') && x.len() > 1 => {
+        return Err(bad(format!("{cmd}: unknown flag {x}, see kc help {cmd}")));
+      }
+      _ => pos.push(x),
+    }
+  }
+
+  let global = set.iter().any(|x| x == "-g");
+  let at_most = |n: usize| match pos.get(n) {
+    Some(x) => Err(bad(format!("{cmd}: unexpected argument {x}"))),
+    None => Ok(()),
+  };
+  let name = |x: Option<&String>| {
+    let x = x.ok_or_else(|| bad(format!("{cmd}: no name given")))?;
+    if !is_name(x) {
+      return Err(bad(format!("invalid name {x}: use letters, digits and _")));
+    }
+
+    Ok(x.clone())
+  };
+
+  let cmd = match cmd.as_str() {
+    "set" | "get" | "copy" | "rm" => {
+      at_most(1)?;
+      let name = name(pos.first())?;
+      match cmd.as_str() {
+        "set" => Cmd::Set { name, global },
+        "get" => Cmd::Get { name, global },
+        "copy" => Cmd::Copy { name, global },
+        _ => Cmd::Rm { name, global },
+      }
+    }
+    "gen" => {
+      at_most(2)?;
+      let length = match pos.get(1) {
+        None => 32,
+        Some(x) => match x.parse() {
+          Ok(0) | Err(_) => return Err(bad(format!("gen: not a positive length: {x}"))),
+          Ok(n) => n,
+        },
+      };
+
+      Cmd::Gen { name: name(pos.first())?, length, global }
+    }
+    "ls" => {
+      at_most(0)?;
+      Cmd::Ls { all: !set.is_empty() }
+    }
+    "run" => {
+      if tail.is_empty() {
+        return Err(bad("usage: kc run [<name>...] [--env-file <file>] -- <cmd> [<arg>...]"));
+      }
+
+      let names = pos.iter().map(|x| name(Some(x))).collect::<io::Result<_>>()?;
+      Cmd::Run { names, env_file, cmd: tail }
+    }
+    _ => {
+      at_most(1)?;
+      Cmd::Import { file: pos.first().cloned().unwrap_or(".env".into()) }
+    }
+  };
+
+  Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn args(line: &str) -> io::Result<Cmd> {
+    parse(line.split_whitespace().map(String::from))
+  }
+
+  fn run(names: &[&str], env_file: Option<&str>, cmd: &[&str]) -> Cmd {
+    let names = names.iter().map(|x| x.to_string()).collect();
+    let cmd = cmd.iter().map(|x| x.to_string()).collect();
+    Cmd::Run { names, env_file: env_file.map(String::from), cmd }
+  }
+
+  #[test]
+  fn commands() {
+    let name = || "HF_TOKEN".to_string();
+    assert_eq!(args("").unwrap(), Cmd::Help(None));
+    assert_eq!(args("help run").unwrap(), Cmd::Help(Some("run".into())));
+    assert_eq!(args("set --help").unwrap(), Cmd::Help(Some("set".into())));
+    assert_eq!(args("--version").unwrap(), Cmd::Version);
+
+    assert_eq!(args("set HF_TOKEN").unwrap(), Cmd::Set { name: name(), global: false });
+    assert_eq!(args("set -g HF_TOKEN").unwrap(), Cmd::Set { name: name(), global: true });
+    assert_eq!(args("get HF_TOKEN -g").unwrap(), Cmd::Get { name: name(), global: true });
+    assert_eq!(args("copy HF_TOKEN").unwrap(), Cmd::Copy { name: name(), global: false });
+    assert_eq!(args("rm HF_TOKEN").unwrap(), Cmd::Rm { name: name(), global: false });
+
+    assert_eq!(args("gen HF_TOKEN").unwrap(), Cmd::Gen { name: name(), length: 32, global: false });
+    assert_eq!(
+      args("gen HF_TOKEN 8 -g").unwrap(),
+      Cmd::Gen { name: name(), length: 8, global: true }
+    );
+
+    assert_eq!(args("ls").unwrap(), Cmd::Ls { all: false });
+    assert_eq!(args("ls --all").unwrap(), Cmd::Ls { all: true });
+    assert_eq!(args("import").unwrap(), Cmd::Import { file: ".env".into() });
+    assert_eq!(args("import a.env").unwrap(), Cmd::Import { file: "a.env".into() });
+  }
+
+  #[test]
+  fn run_takes_the_command_after_dashes() {
+    assert_eq!(args("run -- hf whoami").unwrap(), run(&[], None, &["hf", "whoami"]));
+    assert_eq!(args("run A B -- env").unwrap(), run(&["A", "B"], None, &["env"]));
+    assert_eq!(
+      args("run A --env-file x.env -- ls -la -- y").unwrap(),
+      run(&["A"], Some("x.env"), &["ls", "-la", "--", "y"])
+    );
+    assert_eq!(args("run --env-file=x.env -- env").unwrap(), run(&[], Some("x.env"), &["env"]));
+    assert_eq!(args("run -- env --help").unwrap(), run(&[], None, &["env", "--help"]));
+  }
+
+  #[test]
+  fn errors() {
+    for x in [
+      "nope",
+      "help nope",
+      "set",
+      "set a-b",
+      "set A B",
+      "set A -x",
+      "ls -g",
+      "gen A 0",
+      "gen A x",
+      "get A --env-file x",
+      "run A",
+      "run --",
+      "run --env-file",
+      "run 1A -- env",
+      "import a b",
+    ] {
+      assert!(args(x).is_err(), "{x}");
+    }
+  }
+
+  #[test]
+  fn help_fits_80_columns() {
+    assert!(HELP.starts_with(&format!("kc {}: ", env!("CARGO_PKG_VERSION"))));
+    for (_, text) in COMMANDS.iter().chain([&("", HELP)]) {
+      for x in text.lines() {
+        assert!(x.chars().count() <= 80, "wider than 80 columns: {x}");
+      }
+    }
+  }
+
+  #[test]
+  fn every_command_has_help() {
+    for x in ["set", "gen", "get", "copy", "rm", "ls", "run", "import"] {
+      assert!(help(Some(x)).starts_with(&format!("Usage: kc {x}")), "{x}");
+      assert!(HELP.contains(&format!("\n  {x} ")), "{x}");
+    }
+  }
+}
