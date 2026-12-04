@@ -20,7 +20,7 @@ Each fact has one source, which this file points to: what kc does is `readme.md`
 ## Tests
 
 - `make check` (format; clippy with warnings denied; rust-lint's rules) and `make test` run before every commit.
-- Unit-test what breaks silently: the arguments, the scopes, `.env` parsing and rewriting, the parsing of `security`'s output, the prompt's keys. Unit tests never touch the Keychain.
+- Unit-test what breaks silently: the arguments, the scopes, `.env` parsing and rewriting, the parsing of `security`'s output, `kc dump`'s lines, the prompt's keys. Unit tests never touch the Keychain.
 - The proof of a change to the Keychain or the prompt is the binary `make build` signs on this Mac (an unsigned build's items trust only that build): throwaway names in a scratch folder's scope, removed after. Never read a person's own keys with it: they would move to it.
 
 ## Workflow
