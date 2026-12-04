@@ -5,11 +5,11 @@
 use std::cmp::Reverse;
 use std::fs::File;
 use std::io::{self, IsTerminal, PipeReader, Read, Write};
-use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd};
+use std::mem;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::{mem, thread};
 
 /// Values shorter than this stay as they are: masking them would garble the output.
 const MIN: usize = 4;
@@ -36,7 +36,8 @@ pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<E
   drop(command);
 
   // Ctrl+C reaches the command from the terminal; kc stays to pass on the rest of its output.
-  CHILD.store(child.id() as i32, Ordering::Relaxed);
+  let pid = child.id() as i32;
+  CHILD.store(pid, Ordering::Relaxed);
   if let Ok(x) = File::open("/dev/tty") {
     TTY.store(x.into_raw_fd(), Ordering::Relaxed);
   }
@@ -49,25 +50,31 @@ pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<E
 
   let out = child.stdout.take().map(|x| PipeReader::from(OwnedFd::from(x))).or(shared);
   let err = child.stderr.take().map(|x| PipeReader::from(OwnedFd::from(x)));
+  let out = out.map(|x| Stream(x, Box::new(io::stdout()), Vec::new()));
+  let err = err.map(|x| Stream(x, Box::new(io::stderr()), Vec::new()));
+  let mut streams: Vec<Stream> = out.into_iter().chain(err).collect();
   let mask = Mask::new(values);
-  let copied = thread::scope(|s| {
-    let out = out.map(|x| s.spawn(|| mask.copy(x, io::stdout())));
-    let err = err.map(|x| s.spawn(|| mask.copy(x, io::stderr())));
-    [out, err].into_iter().flatten().map(|x| x.join().expect("copy panicked")).collect::<Vec<_>>()
-  });
 
-  // A closed pipe, as `| head` closes it, ends the command by SIGPIPE, as it would without kc.
-  for e in copied.into_iter().filter_map(Result::err) {
-    if e.kind() != io::ErrorKind::BrokenPipe {
-      let _ = writeln!(io::stderr(), "kc: cannot pass on the output: {e}");
+  // The command ended, but what it left running holds its pipes: kc exits with the command, as
+  // without masking, and a process of its own passes the rest on.
+  if pump(&mask, &mut streams, pid) {
+    // SAFETY: kc has one thread here; the copy ignores the signals the group gets and exits.
+    if unsafe { libc::fork() } == 0 {
+      for x in SIGNALS {
+        unsafe { libc::signal(x, libc::SIG_IGN) };
+      }
+
+      pump(&mask, &mut streams, 0);
+      unsafe { libc::_exit(0) };
     }
   }
 
+  drop(streams);
   // Waited for unreaped, so its ID can't go to another process while forward may still use it.
   // SAFETY: waitid only writes to info; the default handlers are restored once it has ended.
   unsafe {
     let mut info = mem::zeroed();
-    libc::waitid(libc::P_PID, child.id(), &mut info, libc::WEXITED | libc::WNOWAIT);
+    libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT);
     for x in SIGNALS {
       libc::signal(x, libc::SIG_DFL);
     }
@@ -98,6 +105,70 @@ fn one_file() -> bool {
   out.is_some() && out == id(io::stderr().as_fd())
 }
 
+/// Whether the command `pid` has ended, left unreaped.
+fn ended(pid: i32) -> bool {
+  // SAFETY: waitid only writes to info.
+  unsafe {
+    let mut info: libc::siginfo_t = mem::zeroed();
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) == 0 && info.si_pid == pid
+  }
+}
+
+/// Passes the streams on till they close, or, given the command's `pid`, till it has ended and
+/// nothing waits in them: true then.
+fn pump(mask: &Mask, streams: &mut Vec<Stream>, pid: i32) -> bool {
+  let mut chunk = [0; 8192];
+  while !streams.is_empty() {
+    let ended = pid > 0 && ended(pid);
+    let wait = match (pid, ended) {
+      (0, _) => -1,
+      (_, true) => 0,
+      _ => 100,
+    };
+
+    let fd = |x: &Stream| libc::pollfd { fd: x.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let mut fds: Vec<_> = streams.iter().map(fd).collect();
+    // SAFETY: poll writes only to the fds.len() entries of fds.
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
+    if ended && n == 0 {
+      return true;
+    }
+
+    for (i, x) in fds.iter().enumerate().rev() {
+      if x.revents != 0 && !streams[i].pass(mask, &mut chunk) {
+        streams.remove(i);
+      }
+    }
+  }
+
+  false
+}
+
+/// A pipe from the command, where its output goes, and what's held back of a value cut by a read.
+struct Stream(PipeReader, Box<dyn Write>, Vec<u8>);
+
+impl Stream {
+  /// Reads what's there and passes it on masked; false once the pipe or the output is closed.
+  fn pass(&mut self, mask: &Mask, chunk: &mut [u8]) -> bool {
+    let n = match self.0.read(chunk) {
+      Ok(n) => n,
+      Err(e) if e.kind() == io::ErrorKind::Interrupted => return true,
+      Err(_) => 0,
+    };
+
+    match mask.feed(&mut self.2, &chunk[..n], &mut self.1) {
+      Ok(()) => n > 0,
+      // A closed pipe, as `| head` closes it, ends the command by SIGPIPE, as it would without kc.
+      Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
+      Err(e) => {
+        let _ = writeln!(io::stderr(), "kc: cannot pass on the output: {e}");
+        false
+      }
+    }
+  }
+}
+
 /// The values to mask with what replaces each, the longest first, so it wins over one inside it.
 struct Mask(Vec<(Vec<u8>, Vec<u8>)>);
 
@@ -109,27 +180,15 @@ impl Mask {
     Mask(values)
   }
 
-  /// Copies `from` to `to` as it comes, holding back only what may begin a value cut by a read.
-  fn copy(&self, mut from: impl Read, mut to: impl Write) -> io::Result<()> {
-    let mut buf = Vec::new();
-    let mut chunk = [0; 8192];
-    loop {
-      let n = match from.read(&mut chunk) {
-        Ok(0) => break,
-        Ok(n) => n,
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-        Err(e) => return Err(e),
-      };
-
-      buf.extend_from_slice(&chunk[..n]);
-      let (out, held) = self.replace(&buf, false);
-      to.write_all(&out)?;
-      to.flush()?;
-      buf.drain(..buf.len() - held);
-    }
-
-    to.write_all(&self.replace(&buf, true).0)?;
-    to.flush()
+  /// Writes `chunk` after what `held` kept back, masked, and keeps back what may begin a value;
+  /// an empty chunk is the end, which writes it all.
+  fn feed(&self, held: &mut Vec<u8>, chunk: &[u8], to: &mut impl Write) -> io::Result<()> {
+    held.extend_from_slice(chunk);
+    let (out, n) = self.replace(held, chunk.is_empty());
+    to.write_all(&out)?;
+    to.flush()?;
+    held.drain(..held.len() - n);
+    Ok(())
   }
 
   /// `x` with the values replaced, and the length of its end held back unless `end`.
@@ -161,25 +220,15 @@ impl Mask {
 mod tests {
   use super::*;
 
-  /// A reader that gives one chunk a read, as a pipe may.
-  struct Chunks(Vec<&'static str>);
-
-  impl Read for Chunks {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-      if self.0.is_empty() {
-        return Ok(0);
-      }
-
-      let x = self.0.remove(0).as_bytes();
-      buf[..x.len()].copy_from_slice(x);
-      Ok(x.len())
-    }
-  }
-
-  fn masked(values: &[(&str, &str)], chunks: &[&'static str]) -> String {
+  /// `chunks` passed through the mask one read each, then the end.
+  fn masked(values: &[(&str, &str)], chunks: &[&str]) -> String {
     let values = values.iter().map(|(k, x)| (k.to_string(), x.as_bytes().to_vec())).collect();
-    let mut out = Vec::new();
-    Mask::new(values).copy(Chunks(chunks.to_vec()), &mut out).unwrap();
+    let mask = Mask::new(values);
+    let (mut held, mut out) = (Vec::new(), Vec::new());
+    for x in chunks.iter().chain([&""]) {
+      mask.feed(&mut held, x.as_bytes(), &mut out).unwrap();
+    }
+
     String::from_utf8(out).unwrap()
   }
 
