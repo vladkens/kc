@@ -70,9 +70,13 @@ pub fn store(name: &str, scope: &str, value: &[u8]) -> io::Result<()> {
 }
 
 pub fn delete(name: &str, scope: &str) -> io::Result<()> {
-  prompts(false);
-  // SAFETY: a dictionary of CF objects alive for the call.
-  match unsafe { SecItemDelete(item(name, scope, &[]).0) } {
+  let mut status = remove(name, scope, false);
+  // Another build of kc saved it: macOS asks the person.
+  if status == INVALID_OWNER_EDIT && marked(name, scope) {
+    status = remove(name, scope, true);
+  }
+
+  match status {
     0 => Ok(()),
     INVALID_OWNER_EDIT => security_delete(name, scope),
     x => Err(failed("delete", name, scope, x)),
@@ -263,6 +267,15 @@ fn copy(name: &str, scope: &str, ask: bool) -> Result<Vec<u8>, i32> {
 
   // SAFETY: the bytes the CFData holds, while it lives; an empty one may have no pointer.
   Ok(unsafe { slice::from_raw_parts(CFDataGetBytePtr(data.0), len) }.to_vec())
+}
+
+/// Deletes an item, or gives the status of a call that couldn't.
+fn remove(name: &str, scope: &str, ask: bool) -> i32 {
+  prompts(ask);
+  // SAFETY: a dictionary of CF objects alive for the call.
+  let status = unsafe { SecItemDelete(item(name, scope, &[]).0) };
+  prompts(false);
+  status
 }
 
 /// Whether the item has kc's creator code; reading attributes asks nothing.
