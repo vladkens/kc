@@ -7,6 +7,7 @@
 mod args;
 mod dotenv;
 mod keychain;
+mod mask;
 mod prompt;
 mod scope;
 
@@ -14,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::{env, fs};
@@ -148,7 +149,7 @@ fn ls(all: bool) -> io::Result<()> {
   Ok(())
 }
 
-/// Execs `cmd` with the keys set; returns only when it can't run it.
+/// Runs `cmd` with the keys set: execs it, or in a pipe runs it masked and exits with its code.
 fn run(names: &[String], env_file: Option<&str>, cmd: &[String]) -> io::Result<ExitCode> {
   let scopes = scope::cascade(false)?;
   let dirs = &scopes[..scopes.len() - 1];
@@ -201,14 +202,30 @@ fn run(names: &[String], env_file: Option<&str>, cmd: &[String]) -> io::Result<E
     command.env(key, OsStr::from_bytes(&values[x]));
   }
 
-  let e = command.exec();
-  if e.kind() == io::ErrorKind::NotFound {
-    eprintln!("kc: {}: command not found", cmd[0]);
-    return Ok(ExitCode::from(127));
+  // A terminal is the person's to see; output to a pipe or a file, an agent's, gets masked.
+  if io::stdout().is_terminal() && io::stderr().is_terminal() {
+    return Ok(cannot_run(&cmd[0], command.exec()));
   }
 
-  eprintln!("kc: cannot run {}: {e}", cmd[0]);
-  Ok(ExitCode::from(126))
+  let values = found.iter().map(|(key, x)| (key.clone(), values[x].clone())).collect();
+  let status = match mask::run(&mut command, values) {
+    Ok(x) => x,
+    Err(e) => return Ok(cannot_run(&cmd[0], e)),
+  };
+
+  // A command ended by a signal exits as a shell has it: 128 + the signal.
+  let code = status.code().or(status.signal().map(|x| 128 + x)).unwrap_or(1);
+  Ok(ExitCode::from(code.clamp(0, 255) as u8))
+}
+
+fn cannot_run(cmd: &str, e: io::Error) -> ExitCode {
+  if e.kind() == io::ErrorKind::NotFound {
+    eprintln!("kc: {cmd}: command not found");
+    return ExitCode::from(127);
+  }
+
+  eprintln!("kc: cannot run {cmd}: {e}");
+  ExitCode::from(126)
 }
 
 /// Saves a file's values in this folder's scope and puts `kc://KEY` in their place.

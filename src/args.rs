@@ -115,7 +115,9 @@ Run a command with keys in its environment, each as a variable of its name:
 - each <name>, found as kc get finds it;
 - each variable whose value is kc://<name>, or kc:// for its own name, in the
   environment or in the env file (.env, if there is one).
-Fails before running the command if a key isn't found.
+Fails before running the command if a key isn't found. Its stdout and stderr,
+when not a terminal, pass through kc with each value of 4 bytes or more
+replaced by <kc:NAME>, so a pipe, a log or an agent doesn't get the keys.
 ",
   ),
   (
