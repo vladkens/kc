@@ -61,7 +61,7 @@ kc import                        # .env's values into the Keychain
 
 ## 🔑 Scopes
 
-A key saved here belongs to this folder or, in a Git repo, to its main checkout, which its worktrees share. `kc get`, `copy` and `run` look for it from the current folder up to `/`, then in the global scope, and the nearest wins. `kc run` sets every key of the folder scopes by itself; a global key only when it is named or referenced in `.env`:
+A key saved here belongs to this folder or, in a Git repo, to its main checkout, which its worktrees share. `kc get`, `copy` and `run` look for it from the current folder up to `/`, then in the global scope, and the nearest wins. `kc run` sets every key of the folder scopes by itself; a global key, or one saved with `--touch-id`, only when it is named or referenced in `.env`:
 
 ```sh
 DATABASE_URL=postgres://localhost/app

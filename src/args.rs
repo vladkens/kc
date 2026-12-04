@@ -117,7 +117,7 @@ Usage: kc run [<name>...] [--env-file <file>] [--no-mask] -- <cmd> [<arg>...]
 
 Run a command with keys in its environment, each as a variable of its name:
 - every key of this folder's and its parents' scopes, not the global one, whose
-  variable isn't set already;
+  variable isn't set already, but a key saved with --touch-id (kc help set);
 - each <name>, found as kc get finds it;
 - each variable whose value is kc://<name>, or kc:// for its own name, in the
   environment or in the env file (.env, if there is one).
