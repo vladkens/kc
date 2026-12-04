@@ -13,7 +13,7 @@ mod prompt;
 mod scope;
 mod touchid;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -113,8 +113,8 @@ fn lookup(name: &str, global: bool, program: &str) -> io::Result<(String, Vec<u8
   let scopes = scope::cascade(global)?;
   let index = keychain::index()?;
   let scope = keychain::find(name, &scopes, &index).ok_or_else(|| bad(format!("no kc:{name}")))?;
-  let mut values = keychain::read(&[(name.to_string(), scope.to_string())], program)?;
-  Ok((scope.to_string(), values.remove(0)))
+  let mut values = keychain::read(&[(name.to_string(), scope.to_string(), true)], program)?;
+  Ok((scope.to_string(), values.remove(0).unwrap_or_default()))
 }
 
 fn get(name: &str, global: bool) -> io::Result<()> {
@@ -182,34 +182,40 @@ fn run(
     }
   }
 
-  // Each variable to set: the key's name and the scopes to find it in; later ones win.
-  let mut want: BTreeMap<String, (String, &[String])> = BTreeMap::new();
+  // Each variable to set: the key's name, the scopes to find it in and whether it was named or
+  // referenced, which a Touch ID key must be; later ones win.
+  let mut want: BTreeMap<String, (String, &[String], bool)> = BTreeMap::new();
   for (name, scope) in &index {
     if dirs.contains(scope) && env::var_os(name).is_none() {
-      want.insert(name.clone(), (name.clone(), dirs));
+      want.insert(name.clone(), (name.clone(), dirs, false));
     }
   }
 
   for name in names {
-    want.insert(name.clone(), (name.clone(), &scopes));
+    want.insert(name.clone(), (name.clone(), &scopes, true));
   }
 
   for (key, value) in refs {
     let name = value.strip_prefix(REF).filter(|x| !x.is_empty()).unwrap_or(&key).to_string();
-    want.insert(key, (name, &scopes));
+    want.insert(key, (name, &scopes, true));
   }
 
   let mut found = Vec::new();
-  for (key, (name, scopes)) in want {
+  let mut keys: BTreeMap<(String, String), bool> = BTreeMap::new();
+  for (key, (name, scopes, named)) in want {
     let scope = keychain::find(&name, scopes, &index).filter(|_| is_name(&name));
     let Some(scope) = scope else { return Err(bad(format!("{key}: no {REF}{name}"))) };
+    *keys.entry((name.clone(), scope.to_string())).or_default() |= named;
     found.push((key, (name, scope.to_string())));
   }
 
-  let keys: Vec<(String, String)> =
-    found.iter().map(|(_, x)| x.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+  let list: Vec<(String, String, bool)> =
+    keys.iter().map(|((name, scope), named)| (name.clone(), scope.clone(), *named)).collect();
+  let values = keychain::read(&list, &cmd[0])?.into_iter();
   let values: BTreeMap<&(String, String), Vec<u8>> =
-    keys.iter().zip(keychain::read(&keys, &cmd[0])?).collect();
+    keys.keys().zip(values).filter_map(|(x, value)| Some((x, value?))).collect();
+  // A Touch ID key of this folder's that wasn't named stays out.
+  found.retain(|(_, x)| values.contains_key(x));
 
   let mut command = Command::new(&cmd[0]);
   command.args(&cmd[1..]);

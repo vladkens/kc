@@ -55,22 +55,27 @@ pub fn find<'a>(name: &str, scopes: &'a [String], index: &Index) -> Option<&'a s
   scopes.iter().find(|x| index.contains(&key(x))).map(String::as_str)
 }
 
-/// The values of `keys`, each (name, scope), for `program`: a key saved with Touch ID asks the
-/// person first, once for all of them.
-pub fn read(keys: &[(String, String)], program: &str) -> io::Result<Vec<Vec<u8>>> {
+/// The values of `keys`, each (name, scope, named), for `program`. A key saved with Touch ID asks
+/// the person first, once for all of them; one not named is left out instead, as `None`.
+pub fn read(keys: &[(String, String, bool)], program: &str) -> io::Result<Vec<Option<Vec<u8>>>> {
   let data =
-    keys.iter().map(|(name, scope)| stored(name, scope)).collect::<io::Result<Vec<_>>>()?;
+    keys.iter().map(|(name, scope, _)| stored(name, scope)).collect::<io::Result<Vec<_>>>()?;
   let marked: Vec<String> = keys
     .iter()
     .zip(&data)
-    .filter(|(_, x)| touchid::unmark(x).is_some())
-    .map(|((name, scope), _)| label(name, scope))
+    .filter(|((_, _, named), x)| *named && touchid::unmark(x).is_some())
+    .map(|((name, scope, _), _)| label(name, scope))
     .collect();
   if !marked.is_empty() {
     touchid::ask(&format!("read {} for {program}", marked.join(", ")))?;
   }
 
-  Ok(data.into_iter().map(|x| touchid::unmark(&x).map(<[u8]>::to_vec).unwrap_or(x)).collect())
+  let values = keys.iter().zip(data).map(|((_, _, named), x)| match touchid::unmark(&x) {
+    Some(_) if !named => None,
+    Some(value) => Some(value.to_vec()),
+    None => Some(x),
+  });
+  Ok(values.collect())
 }
 
 /// A key's data as saved, a Touch ID mark and all.

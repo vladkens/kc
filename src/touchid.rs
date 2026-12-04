@@ -5,7 +5,7 @@
 //! and any program may rewrite an item's attributes but not read its value, so the mark is in it.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::mpsc;
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::{io, mem};
 
 use crate::bad;
@@ -17,6 +17,10 @@ const MARK: &[u8] = b"\0kc:touch-id\0";
 const DEVICE_OWNER: isize = 2;
 /// NSUTF8StringEncoding.
 const UTF8: usize = 4;
+
+/// The dialog's reply, from LocalAuthentication's queue: statics, which outlive that queue's use.
+static REPLY: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+static REPLIED: Condvar = Condvar::new();
 
 pub fn mark(value: &[u8]) -> Vec<u8> {
   [MARK, value].concat()
@@ -46,30 +50,30 @@ pub fn check() -> io::Result<()> {
 /// Asks the person to confirm with Touch ID or the password, for `reason`: macOS shows
 /// `kc is trying to <reason>.` Fails when they cancel or can't.
 pub fn ask(reason: &str) -> io::Result<()> {
-  let (tx, rx) = mpsc::channel();
   let block = Block {
     isa: (&raw const _NSConcreteStackBlock).cast(),
     flags: 0,
     reserved: 0,
     invoke: replied,
     descriptor: &DESCRIPTOR,
-    reply: &tx,
   };
 
-  // SAFETY: as in `check`; LocalAuthentication copies the block, which points at `tx`, alive
-  // until its reply is received, as are the context and the reason.
+  // SAFETY: as in `check`; LocalAuthentication copies the block, and the context and the reason
+  // live until the reply is in.
   let reply = unsafe {
     let (context, reason) = (context()?, string(reason));
     let evaluate: unsafe extern "C" fn(Id, Sel, isize, Id, *const Block) = mem::transmute(MSG_SEND);
     let sel = sel(c"evaluatePolicy:localizedReason:reply:");
     evaluate(context, sel, DEVICE_OWNER, reason, &block);
-    let reply = rx.recv();
+    let reply = REPLY.lock().unwrap_or_else(PoisonError::into_inner);
+    let reply =
+      REPLIED.wait_while(reply, |x| x.is_none()).unwrap_or_else(PoisonError::into_inner).take();
     release(reason);
     release(context);
     reply
   };
 
-  let reply = reply.map_err(|_| bad("no reply from LocalAuthentication"))?;
+  let reply = reply.unwrap_or_else(|| Err("no reply".into()));
   reply.map_err(|e| bad(format!("not confirmed: {e}")))
 }
 
@@ -96,7 +100,7 @@ unsafe extern "C" {}
 /// objc_msgSend, cast to each message's own function type before a call: arm64 needs the exact one.
 const MSG_SEND: unsafe extern "C" fn() = objc_msgSend;
 
-/// A block literal as clang lays out `^(BOOL ok, NSError *error)`, holding where its reply goes:
+/// A block literal as clang lays out `^(BOOL ok, NSError *error)`, capturing nothing:
 /// https://clang.llvm.org/docs/Block-ABI-Apple.html
 #[repr(C)]
 struct Block {
@@ -105,7 +109,6 @@ struct Block {
   reserved: i32,
   invoke: unsafe extern "C" fn(*const Block, u8, Id),
   descriptor: *const Descriptor,
-  reply: *const mpsc::Sender<Result<(), String>>,
 }
 
 #[repr(C)]
@@ -114,14 +117,14 @@ struct Descriptor {
   size: usize,
 }
 
-/// No copy or dispose helpers: `Block_copy` copies the bytes, the reply's address with them.
+/// No copy or dispose helpers: `Block_copy` copies the bytes.
 static DESCRIPTOR: Descriptor = Descriptor { reserved: 0, size: size_of::<Block>() };
 
 /// The block's code: LocalAuthentication calls it once, on a queue of its own.
-unsafe extern "C" fn replied(block: *const Block, ok: u8, error: Id) {
+unsafe extern "C" fn replied(_: *const Block, ok: u8, error: Id) {
   let reply = if ok != 0 { Ok(()) } else { Err(describe(error)) };
-  // SAFETY: a copy of `ask`'s block, whose sender `ask` keeps until this reply is received.
-  let _ = unsafe { &*(*block).reply }.send(reply);
+  *REPLY.lock().unwrap_or_else(PoisonError::into_inner) = Some(reply);
+  REPLIED.notify_one();
 }
 
 fn sel(name: &CStr) -> Sel {
@@ -199,8 +202,8 @@ mod tests {
 
   #[test]
   fn a_block_is_laid_out_as_clang_does() {
-    // isa, flags and reserved, invoke, descriptor, then the captured pointer.
-    assert_eq!(size_of::<Block>(), 40);
+    // isa, flags and reserved, invoke, descriptor.
+    assert_eq!(size_of::<Block>(), 32);
     assert_eq!(mem::offset_of!(Block, invoke), 16);
   }
 }

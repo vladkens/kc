@@ -59,9 +59,10 @@ cancels.
 
 --touch-id: kc get, copy and run ask for Touch ID, or the login password, before
 they read the key, once a call for all such keys; over ssh, on the Mac's own
-screen. kc asks, not macOS, which gates no command-line tool's keys: kc 0.1.0,
-older than the flag, reads the key without asking. kc set without the flag
-saves the key as an ordinary one.
+screen. kc run sets such a key only when it is named or referenced, like a
+global one. The asking is kc's own, as macOS gates no command-line tool's keys:
+kc 0.1.0, older than the flag, reads the key without asking. kc set without the
+flag saves the key as an ordinary one.
 ",
   ),
   (
