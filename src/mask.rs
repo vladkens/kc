@@ -74,7 +74,10 @@ pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<E
   // Ended with its pipes held by what it left running: kc exits, a fork of it passes the rest on.
   if pump(&mask, &mut streams, Some(pid)) {
     // SAFETY: kc has one thread here; the copy ignores the signals the group gets and exits.
-    if unsafe { libc::fork() } == 0 {
+    let fork = unsafe { libc::fork() };
+    if fork < 0 {
+      pump(&mask, &mut streams, None);
+    } else if fork == 0 {
       for x in SIGNALS {
         unsafe { libc::signal(x, libc::SIG_IGN) };
       }
