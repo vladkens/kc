@@ -1,5 +1,274 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/kc
 //! kc: secrets in the macOS Keychain per project folder, run into commands as environment
-//! variables.
+//! variables. The Keychain is reached through `security` (`keychain.rs`), a key's scope is a
+//! folder or global (`scope.rs`), `.env` files hold `kc://` references (`dotenv.rs`), and `set`
+//! reads a value masked (`prompt.rs`).
 
-fn main() {}
+mod args;
+mod dotenv;
+mod keychain;
+mod prompt;
+mod scope;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::io::{self, IsTerminal, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
+use std::{env, fs};
+
+use args::Cmd;
+
+/// A reference to a key in `.env` or the environment: `kc://NAME`, or `kc://` for the variable's
+/// own name.
+const REF: &str = "kc://";
+
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+fn main() -> ExitCode {
+  let cmd = match args::parse(env::args().skip(1)) {
+    Ok(x) => x,
+    Err(e) => {
+      eprintln!("kc: {e}");
+      return ExitCode::from(2);
+    }
+  };
+
+  match start(cmd) {
+    Ok(code) => code,
+    Err(e) => {
+      eprintln!("kc: {e}");
+      ExitCode::FAILURE
+    }
+  }
+}
+
+fn start(cmd: Cmd) -> io::Result<ExitCode> {
+  match cmd {
+    Cmd::Help(cmd) => print!("{}", args::help(cmd.as_deref())),
+    Cmd::Version => println!("kc {}", env!("CARGO_PKG_VERSION")),
+    Cmd::Set { name, global } => set(&name, global)?,
+    Cmd::Gen { name, length, global } => generate(&name, length, global)?,
+    Cmd::Get { name, global } => get(&name, global)?,
+    Cmd::Copy { name, global } => copy(&name, global)?,
+    Cmd::Rm { name, global } => rm(&name, global)?,
+    Cmd::Ls { all } => ls(all)?,
+    Cmd::Run { names, env_file, cmd } => return run(&names, env_file.as_deref(), &cmd),
+    Cmd::Import { file } => return import(&file),
+  }
+
+  Ok(ExitCode::SUCCESS)
+}
+
+pub fn bad(msg: impl Into<String>) -> io::Error {
+  io::Error::other(msg.into())
+}
+
+/// A key's name, as an environment variable's: letters, digits and `_`, not starting with a digit.
+pub fn is_name(x: &str) -> bool {
+  let mut chars = x.chars();
+  chars.next().is_some_and(|x| x == '_' || x.is_ascii_alphabetic())
+    && chars.all(|x| x == '_' || x.is_ascii_alphanumeric())
+}
+
+fn set(name: &str, global: bool) -> io::Result<()> {
+  let scope = scope::here(global)?;
+  let label = keychain::label(name, &scope);
+  let value = prompt::secret(&format!("{label}: "))?.filter(|x| !x.is_empty());
+  let Some(value) = value else { return Err(bad(format!("{label} not saved"))) };
+
+  keychain::store(name, &scope, &value)?;
+  println!("{label} saved");
+  Ok(())
+}
+
+fn generate(name: &str, length: usize, global: bool) -> io::Result<()> {
+  let scope = scope::here(global)?;
+  let label = keychain::label(name, &scope);
+  if keychain::index()?.contains(&(name.to_string(), scope.clone())) {
+    return Err(bad(format!("{label} exists, kc rm it first")));
+  }
+
+  // SAFETY: arc4random_uniform takes and returns plain integers.
+  let random = || unsafe { libc::arc4random_uniform(ALPHABET.len() as u32) } as usize;
+  let value: Vec<u8> = (0..length).map(|_| ALPHABET[random()]).collect();
+  keychain::store(name, &scope, &value)?;
+  pbcopy(&value)?;
+  println!("{label} saved and copied");
+  Ok(())
+}
+
+/// The value of `name` from the nearest scope that has it, and that scope.
+fn lookup(name: &str, global: bool) -> io::Result<(String, Vec<u8>)> {
+  let scopes = scope::cascade(global)?;
+  let index = keychain::index()?;
+  let scope = keychain::find(name, &scopes, &index).ok_or_else(|| bad(format!("no kc:{name}")))?;
+  Ok((scope.to_string(), keychain::read(name, scope)?))
+}
+
+fn get(name: &str, global: bool) -> io::Result<()> {
+  if io::stdout().is_terminal() {
+    let hint = format!("kc copy {name}{}", if global { " -g" } else { "" });
+    return Err(bad(format!("not printing a secret to the terminal, use {hint}")));
+  }
+
+  let (_, value) = lookup(name, global)?;
+  let mut out = io::stdout().lock();
+  out.write_all(&value)?;
+  out.flush()
+}
+
+fn copy(name: &str, global: bool) -> io::Result<()> {
+  let (scope, value) = lookup(name, global)?;
+  pbcopy(&value)?;
+  println!("{} copied", keychain::label(name, &scope));
+  Ok(())
+}
+
+fn rm(name: &str, global: bool) -> io::Result<()> {
+  let scope = scope::here(global)?;
+  keychain::delete(name, &scope)?;
+  println!("{} deleted", keychain::label(name, &scope));
+  Ok(())
+}
+
+fn ls(all: bool) -> io::Result<()> {
+  let mut rows = keychain::index()?;
+  if !all {
+    let scopes = scope::cascade(false)?;
+    rows.retain(|(_, x)| scopes.contains(x));
+  }
+
+  let width = rows.iter().map(|(x, _)| x.len()).max().unwrap_or(0);
+  for (name, scope) in rows {
+    println!("{name:<width$}  {scope}");
+  }
+
+  Ok(())
+}
+
+/// Execs `cmd` with the keys of this folder's scopes, the named ones and the `kc://` references
+/// set; returns only when it can't.
+fn run(names: &[String], env_file: Option<&str>, cmd: &[String]) -> io::Result<ExitCode> {
+  let scopes = scope::cascade(false)?;
+  let dirs = &scopes[..scopes.len() - 1];
+  let index = keychain::index()?;
+
+  let mut refs: BTreeMap<String, String> = env::vars_os()
+    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+    .filter(|(_, v)| v.starts_with(REF))
+    .collect();
+  let path = Path::new(env_file.unwrap_or(".env"));
+  if env_file.is_some() || path.exists() {
+    for x in dotenv::entries(&dotenv::load(path)?) {
+      if let Some(value) = x.value.filter(|x| x.starts_with(REF)) {
+        refs.insert(x.key, value);
+      }
+    }
+  }
+
+  // Each variable to set: the key's name and the scopes to find it in; later ones win.
+  let mut want: BTreeMap<String, (String, &[String])> = BTreeMap::new();
+  for (name, scope) in &index {
+    if dirs.contains(scope) && env::var_os(name).is_none() {
+      want.insert(name.clone(), (name.clone(), dirs));
+    }
+  }
+
+  for name in names {
+    want.insert(name.clone(), (name.clone(), &scopes));
+  }
+
+  for (key, value) in refs {
+    let name = value.strip_prefix(REF).filter(|x| !x.is_empty()).unwrap_or(&key).to_string();
+    want.insert(key, (name, &scopes));
+  }
+
+  let mut found = Vec::new();
+  for (key, (name, scopes)) in want {
+    let scope = keychain::find(&name, scopes, &index).filter(|_| is_name(&name));
+    let Some(scope) = scope else { return Err(bad(format!("{key}: no {REF}{name}"))) };
+    found.push((key, (name, scope.to_string())));
+  }
+
+  let keys: BTreeSet<&(String, String)> = found.iter().map(|(_, x)| x).collect();
+  let values: BTreeMap<&(String, String), Vec<u8>> =
+    keys.into_iter().map(|x| Ok((x, keychain::read(&x.0, &x.1)?))).collect::<io::Result<_>>()?;
+
+  let mut command = Command::new(&cmd[0]);
+  command.args(&cmd[1..]);
+  for (key, x) in &found {
+    command.env(key, OsStr::from_bytes(&values[x]));
+  }
+
+  let e = command.exec();
+  if e.kind() == io::ErrorKind::NotFound {
+    eprintln!("kc: {}: command not found", cmd[0]);
+    return Ok(ExitCode::from(127));
+  }
+
+  eprintln!("kc: cannot run {}: {e}", cmd[0]);
+  Ok(ExitCode::from(126))
+}
+
+/// Saves a file's values in this folder's scope and puts `kc://KEY` in their place.
+fn import(file: &str) -> io::Result<ExitCode> {
+  let scope = scope::here(false)?;
+  let path = fs::canonicalize(file).map_err(|_| bad(format!("cannot read {file}")))?;
+  let mut lines = dotenv::load(&path)?;
+  let (mut imported, mut skipped) = (Vec::new(), Vec::new());
+  for x in dotenv::entries(&lines) {
+    match &x.value {
+      Some(value) if value.is_empty() || value.starts_with(REF) => {}
+      Some(value) if keychain::store(&x.key, &scope, value.as_bytes()).is_ok() => {
+        let line = &lines[x.line];
+        lines[x.line] = format!("{}{REF}{}{}", &line[..x.span.start], x.key, &line[x.span.end..]);
+        imported.push(x.key);
+      }
+      _ => skipped.push(x.key),
+    }
+  }
+
+  if !imported.is_empty() {
+    dotenv::save(&path, &lines)?;
+    println!("imported into {scope}: {}", imported.join(", "));
+  }
+
+  if !skipped.is_empty() {
+    println!("skipped: {}", skipped.join(", "));
+    return Ok(ExitCode::FAILURE);
+  }
+
+  Ok(ExitCode::SUCCESS)
+}
+
+fn pbcopy(value: &[u8]) -> io::Result<()> {
+  let mut child = Command::new("pbcopy").stdin(Stdio::piped()).spawn()?;
+  if let Some(mut stdin) = child.stdin.take() {
+    stdin.write_all(value)?;
+  }
+
+  if !child.wait()?.success() {
+    return Err(bad("pbcopy failed"));
+  }
+
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn names() {
+    for x in ["HF_TOKEN", "_x", "a1"] {
+      assert!(is_name(x), "{x}");
+    }
+
+    for x in ["", "1A", "A-B", "A B", "Ä"] {
+      assert!(!is_name(x), "{x}");
+    }
+  }
+}
