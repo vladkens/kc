@@ -218,8 +218,11 @@ fn run(
     Err(e) => return Ok(cannot_run(&cmd[0], e)),
   };
 
+  // Not a signal that dumps core: it would leave a crash report or a core file of kc, keys in it.
+  use libc::{SIGABRT, SIGBUS, SIGEMT, SIGFPE, SIGILL, SIGQUIT, SIGSEGV, SIGSYS, SIGTRAP};
+  let core = [SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGEMT, SIGFPE, SIGBUS, SIGSEGV, SIGSYS];
   // A command ended by a signal ends kc by it too, as with exec, so a shell loop stops on Ctrl+C.
-  if let Some(x) = status.signal() {
+  if let Some(x) = status.signal().filter(|x| !core.contains(x)) {
     // SAFETY: the signal's default action, which ends kc; 128 + the signal if it doesn't.
     unsafe {
       libc::signal(x, libc::SIG_DFL);
