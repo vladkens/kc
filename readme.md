@@ -26,7 +26,7 @@ kc run -- hf whoami    # hf gets HF_TOKEN in its environment
 - 🚀 **`kc run`** puts keys in a command's environment; `.env` files keep `kc://` references
 - 📥 `kc import` moves a `.env` file's values into the Keychain and rewrites the file
 - 🤖 **Out of sight**: `kc get` writes only to a pipe, never to a terminal an agent reads
-- ⌨️ A masked prompt that takes long and multi-line pastes: certificates, private keys
+- ⌨️ A masked prompt with stars; pastes of a few KB work, line breaks too (private keys)
 - 🎲 `kc gen` saves a random value and copies it
 - 🪶 One small Rust binary using Apple's `security`: no Keychain prompts after updates
 

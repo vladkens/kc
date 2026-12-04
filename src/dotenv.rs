@@ -1,6 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/kc
 //! `.env` files: their `KEY=value` lines, read as python-dotenv and Docker Compose read them, and
-//! their rewrite in place.
+//! their rewrite in place. A value they would change (escapes, `$` expansion) is not taken.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -14,7 +14,7 @@ use crate::{bad, is_name};
 pub struct Entry {
   pub line: usize,
   pub key: String,
-  /// `None` for a value kc can't take as it is: multi-line, or quoted with escapes.
+  /// `None` for a value kc can't take as it is: multi-line, with escapes or `$`, an open quote.
   pub value: Option<String>,
   /// Where the value is in its line, its quotes included.
   pub span: Range<usize>,
@@ -42,13 +42,9 @@ pub fn save(path: &Path, lines: &[String]) -> io::Result<()> {
 
 pub fn entries(lines: &[String]) -> Vec<Entry> {
   let mut found = Vec::new();
-  let mut open = None;
+  let mut next = 0;
   for (i, line) in lines.iter().enumerate() {
-    if let Some(quote) = open {
-      if line.contains(quote) {
-        open = None;
-      }
-
+    if i < next {
       continue;
     }
 
@@ -58,17 +54,16 @@ pub fn entries(lines: &[String]) -> Vec<Entry> {
     let start = line.len() - raw.len();
     let Some(quote) = raw.chars().next().filter(|x| *x == '"' || *x == '\'') else {
       let value = rest[..comment(rest)].trim();
-      found.push(Entry {
-        line: i,
-        key,
-        value: Some(value.into()),
-        span: start..start + value.len(),
-      });
+      let span = start..start + value.len();
+      let value = Some(value).filter(|x| !x.contains('$')).map(String::from);
+      found.push(Entry { line: i, key, value, span });
       continue;
     };
 
     let Some(close) = raw[1..].find(quote).map(|x| x + 1) else {
-      open = Some(quote);
+      // A multi-line value ends at the next line with its quote; with none, only this line is bad.
+      let end = lines[i + 1..].iter().position(|x| x.contains(quote));
+      next = end.map_or(i + 1, |x| i + x + 2);
       found.push(Entry { line: i, key, value: None, span: start..start });
       continue;
     };
@@ -76,6 +71,7 @@ pub fn entries(lines: &[String]) -> Vec<Entry> {
     let (value, tail) = (&raw[1..close], &raw[close + 1..]);
     let after = tail.trim_start();
     let clean = !value.contains('\\')
+      && (quote == '\'' || !value.contains('$'))
       && (after.is_empty() || (after.starts_with('#') && after.len() < tail.len()));
     let value = clean.then(|| value.to_string());
     found.push(Entry { line: i, key, value, span: start..start + close + 1 });
@@ -152,6 +148,24 @@ mod tests {
         entry("export", Some("1"), "1"),
         entry("D", Some("2"), "2"),
         entry("E", Some("ok"), "'ok'"),
+      ]
+    );
+  }
+
+  #[test]
+  fn an_open_quote_spoils_only_its_line() {
+    let want = [entry("A", None, ""), entry("B", Some("1"), "1"), entry("C", None, "")];
+    assert_eq!(values("A='abc\nB=1\nC=\"x"), want);
+  }
+
+  #[test]
+  fn values_that_expand_are_not_taken() {
+    assert_eq!(
+      values("A=${HOST}/x\nB=\"$HOME\"\nC='$5ecret'"),
+      [
+        entry("A", None, "${HOST}/x"),
+        entry("B", None, "\"$HOME\""),
+        entry("C", Some("$5ecret"), "'$5ecret'"),
       ]
     );
   }

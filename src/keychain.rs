@@ -4,9 +4,7 @@
 //! service `kc:<name>` and the account its scope.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};
 
 use crate::{bad, is_name};
@@ -53,33 +51,34 @@ pub fn read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   value.ok_or_else(|| bad(format!("cannot read {}", label(name, scope))))
 }
 
-/// Saves `value` over one there; one too long for a stdin line goes as an argument, seen in `ps`.
+/// Saves `value` over one there, on security's stdin: an argument would show in `ps`.
 pub fn store(name: &str, scope: &str, value: &[u8]) -> io::Result<()> {
   let (service, label) = (format!("kc:{name}"), label(name, scope));
-  let args = ["add-generic-password", "-U", "-a", scope, "-s", &service, "-l", &label, "-w"];
+  let args = ["add-generic-password", "-U", "-a", scope, "-s", &service, "-l", &label];
   let mut line = args.iter().map(|x| quote(x.as_bytes())).collect::<Vec<_>>().join(&b' ');
-  line.push(b' ');
-  line.extend(quote(value));
-  line.push(b'\n');
-
-  let ok = if value.contains(&0) {
-    false
-  } else if !value.contains(&b'\n') && line.len() <= LINE_MAX {
-    let mut command = Command::new(SECURITY);
-    command.arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = command.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-      stdin.write_all(&line)?;
-    }
-
-    child.wait()?.success()
+  // A line can't hold a line break, so such a value goes in hex.
+  if value.iter().any(|x| matches!(x, b'\n' | b'\r' | 0)) {
+    line.extend(b" -X ");
+    line.extend(value.iter().flat_map(|x| format!("{x:02x}").into_bytes()));
   } else {
-    let mut command = Command::new(SECURITY);
-    command.args(args).arg(OsStr::from_bytes(value));
-    command.stdout(Stdio::null()).stderr(Stdio::null()).status()?.success()
-  };
+    line.extend(b" -w ");
+    line.extend(quote(value));
+  }
 
-  if !ok {
+  line.push(b'\n');
+  if line.len() > LINE_MAX {
+    let max = format!("security takes a command of at most {LINE_MAX} bytes");
+    return Err(bad(format!("{label} not saved: too long, {max}")));
+  }
+
+  let mut command = Command::new(SECURITY);
+  command.arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+  let mut child = command.spawn()?;
+  if let Some(mut stdin) = child.stdin.take() {
+    stdin.write_all(&line)?;
+  }
+
+  if !child.wait()?.success() {
     return Err(bad(format!("{label} not saved")));
   }
 

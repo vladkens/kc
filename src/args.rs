@@ -40,8 +40,9 @@ Usage: kc set <name> [-g]
 
 Prompt for a value and save it as <name> in this folder's scope, or the global
 one with -g, in place of one there. The value is read from the terminal and
-shown as stars; a pasted one may be long or span lines. Enter saves, Ctrl+U
-clears, Ctrl+C cancels.
+shown as stars; a pasted one may span lines. Enter saves, Ctrl+U clears, Ctrl+C
+cancels. It reaches security on its stdin, which takes up to about 4 KB, 2 KB
+with line breaks.
 ",
   ),
   (
@@ -110,8 +111,9 @@ Usage: kc import [<file>]
 
 Move the values of a .env file (.env by default) into the Keychain, in this
 folder's scope: each KEY=value is saved as KEY and becomes KEY=kc://KEY in the
-file, for kc run. Empty values and kc:// ones stay; multi-line ones and ones
-with escapes are listed as skipped.
+file, for kc run. Empty and kc:// values stay. Listed as skipped and left in
+the file: values with line breaks, escapes or $ (they would change), and keys
+already in this scope or twice in the file (kc rm a key to import it).
 ",
   ),
 ];

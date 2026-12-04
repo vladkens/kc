@@ -216,13 +216,20 @@ fn import(file: &str) -> io::Result<ExitCode> {
   let scope = scope::here(false)?;
   let path = fs::canonicalize(file).map_err(|_| bad(format!("cannot read {file}")))?;
   let mut lines = dotenv::load(&path)?;
+  let mut have = keychain::index()?;
+
   let (mut imported, mut skipped) = (Vec::new(), Vec::new());
   for x in dotenv::entries(&lines) {
+    // A key already in this scope, or met earlier in the file, isn't replaced.
+    let key = (x.key.clone(), scope.clone());
     match &x.value {
       Some(value) if value.is_empty() || value.starts_with(REF) => {}
-      Some(value) if keychain::store(&x.key, &scope, value.as_bytes()).is_ok() => {
+      Some(value)
+        if !have.contains(&key) && keychain::store(&x.key, &scope, value.as_bytes()).is_ok() =>
+      {
         let line = &lines[x.line];
         lines[x.line] = format!("{}{REF}{}{}", &line[..x.span.start], x.key, &line[x.span.end..]);
+        have.insert(key);
         imported.push(x.key);
       }
       _ => skipped.push(x.key),
