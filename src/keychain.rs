@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use std::{env, mem, ptr, slice, thread};
 
-use crate::{bad, is_name};
+use crate::{bad, is_name, touchid};
 
 const SECURITY: &str = "/usr/bin/security";
 // errSecItemNotFound, as security's exit code.
@@ -55,7 +55,47 @@ pub fn find<'a>(name: &str, scopes: &'a [String], index: &Index) -> Option<&'a s
   scopes.iter().find(|x| index.contains(&key(x))).map(String::as_str)
 }
 
-pub fn read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
+/// The values of `keys`, each (name, scope, named), for `program`. A key saved with Touch ID asks
+/// the person first, once for all of them; one not named is left out instead, as `None`.
+pub fn read(keys: &[(String, String, bool)], program: &str) -> io::Result<Vec<Option<Vec<u8>>>> {
+  let data =
+    keys.iter().map(|(name, scope, _)| stored(name, scope)).collect::<io::Result<Vec<_>>>()?;
+  let marked = keys.iter().zip(&data).filter(|((_, _, named), x)| *named && is_marked(x));
+  confirm(marked.map(|((name, scope, _), _)| label(name, scope)).collect(), program)?;
+
+  let values = keys.iter().zip(data).map(|((_, _, named), x)| match touchid::unmark(&x) {
+    Some(_) if !named => None,
+    Some(value) => Some(value.to_vec()),
+    None => Some(x),
+  });
+  Ok(values.collect())
+}
+
+/// The data of `keys`, each (name, scope), as saved, a Touch ID mark and all, for `program`: a
+/// marked key asks the person first, once for all of them. `kc dump` writes it so, and a key stays
+/// marked where `kc load` saves it.
+pub fn read_as_saved(keys: &[(String, String)], program: &str) -> io::Result<Vec<Vec<u8>>> {
+  let data =
+    keys.iter().map(|(name, scope)| stored(name, scope)).collect::<io::Result<Vec<_>>>()?;
+  let marked = keys.iter().zip(&data).filter(|(_, x)| is_marked(x));
+  confirm(marked.map(|((name, scope), _)| label(name, scope)).collect(), program)?;
+  Ok(data)
+}
+
+fn is_marked(data: &[u8]) -> bool {
+  touchid::unmark(data).is_some()
+}
+
+/// Asks the person to let `program` read the `marked` keys, if there are any.
+fn confirm(marked: Vec<String>, program: &str) -> io::Result<()> {
+  match marked.is_empty() {
+    true => Ok(()),
+    false => touchid::ask(&format!("read {} for {program}", marked.join(", "))),
+  }
+}
+
+/// A key's data as saved, a Touch ID mark and all.
+fn stored(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   let mut value = copy(name, scope, false);
   // `security` saved it, with no creator code: a team-signed kc takes it over, others only read it.
   if matches!(value, Err(AUTH_FAILED)) && !marked(name, scope) {
@@ -128,7 +168,7 @@ fn migrate(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   }
 
   if marked(name, scope) {
-    return read(name, scope);
+    return stored(name, scope);
   }
 
   let value = security_read(name, scope)?;

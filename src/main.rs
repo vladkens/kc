@@ -2,8 +2,9 @@
 //! kc: secrets in the macOS Keychain per project folder, run into commands as environment
 //! variables. The Keychain is reached through Security.framework (`keychain.rs`), a key's scope
 //! is a folder or global (`scope.rs`), `.env` files hold `kc://` references (`dotenv.rs`),
-//! `set` reads a value masked (`prompt.rs`) or from stdin, and `dump` and `load` move keys
-//! between Macs (`dump.rs`).
+//! `set` reads a value masked (`prompt.rs`) or from stdin, a key set with `--touch-id` asks the
+//! person before it is read (`touchid.rs`), and `dump` and `load` move keys between Macs
+//! (`dump.rs`).
 
 mod args;
 mod dotenv;
@@ -13,8 +14,9 @@ mod log;
 mod mask;
 mod prompt;
 mod scope;
+mod touchid;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -57,7 +59,7 @@ fn start(cmd: Cmd) -> io::Result<ExitCode> {
   match cmd {
     Cmd::Help(cmd) => print!("{}", args::help(cmd.as_deref())),
     Cmd::Version => println!("kc {}", env!("CARGO_PKG_VERSION")),
-    Cmd::Set { name, global } => set(&name, global)?,
+    Cmd::Set { name, global, touch_id } => set(&name, global, touch_id)?,
     Cmd::Gen { name, length, global } => generate(&name, length, global)?,
     Cmd::Get { name, global } => get(&name, global)?,
     Cmd::Copy { name, global } => copy(&name, global)?,
@@ -83,9 +85,14 @@ pub fn is_name(x: &str) -> bool {
     && chars.all(|x| x == '_' || x.is_ascii_alphanumeric())
 }
 
-fn set(name: &str, global: bool) -> io::Result<()> {
+fn set(name: &str, global: bool, touch_id: bool) -> io::Result<()> {
   let scope = scope::here(global)?;
   let label = keychain::label(name, &scope);
+  // A key no one could read: on a Mac with no login password, LocalAuthentication can't ask.
+  if touch_id {
+    touchid::check().map_err(|e| bad(format!("{label} not saved: {e}")))?;
+  }
+
   // A pipe or a file holds the value; a terminal, /dev/null (xargs, launchers) or none: the prompt.
   let data = fs::metadata("/dev/stdin").is_ok_and(|x| !x.file_type().is_char_device());
   let value = match data {
@@ -97,9 +104,10 @@ fn set(name: &str, global: bool) -> io::Result<()> {
     return Err(bad(format!("{label} not saved")));
   };
 
+  let value = if touch_id { touchid::mark(&value) } else { value };
   keychain::store(name, &scope, &value)?;
   log::note("set", &[(name, &scope)]);
-  println!("{label} saved");
+  println!("{label} saved{}", if touch_id { ", read with Touch ID" } else { "" });
   Ok(())
 }
 
@@ -143,12 +151,13 @@ fn generate(name: &str, length: usize, global: bool) -> io::Result<()> {
   Ok(())
 }
 
-/// The value of `name` from the nearest scope that has it, and that scope.
-fn lookup(name: &str, global: bool) -> io::Result<(String, Vec<u8>)> {
+/// The value of `name` from the nearest scope that has it, and that scope, for `program`.
+fn lookup(name: &str, global: bool, program: &str) -> io::Result<(String, Vec<u8>)> {
   let scopes = scope::cascade(global)?;
   let index = keychain::index()?;
   let scope = keychain::find(name, &scopes, &index).ok_or_else(|| bad(format!("no kc:{name}")))?;
-  Ok((scope.to_string(), keychain::read(name, scope)?))
+  let mut values = keychain::read(&[(name.to_string(), scope.to_string(), true)], program)?;
+  Ok((scope.to_string(), values.remove(0).unwrap_or_default()))
 }
 
 fn get(name: &str, global: bool) -> io::Result<()> {
@@ -157,7 +166,7 @@ fn get(name: &str, global: bool) -> io::Result<()> {
     return Err(bad(format!("not printing a secret to the terminal, use {hint}")));
   }
 
-  let (scope, value) = lookup(name, global)?;
+  let (scope, value) = lookup(name, global, "kc get")?;
   log::note("get", &[(name, &scope)]);
   let mut out = io::stdout().lock();
   out.write_all(&value)?;
@@ -165,7 +174,7 @@ fn get(name: &str, global: bool) -> io::Result<()> {
 }
 
 fn copy(name: &str, global: bool) -> io::Result<()> {
-  let (scope, value) = lookup(name, global)?;
+  let (scope, value) = lookup(name, global, "kc copy")?;
   log::note("copy", &[(name, &scope)]);
   pbcopy(&value)?;
   println!("{} copied", keychain::label(name, &scope));
@@ -219,33 +228,41 @@ fn run(
     }
   }
 
-  // Each variable to set: the key's name and the scopes to find it in; later ones win.
-  let mut want: BTreeMap<String, (String, &[String])> = BTreeMap::new();
+  // Each variable to set: the key's name, the scopes to find it in and whether it was named or
+  // referenced, which a Touch ID key must be; later ones win.
+  let mut want: BTreeMap<String, (String, &[String], bool)> = BTreeMap::new();
   for (name, scope) in &index {
     if dirs.contains(scope) && env::var_os(name).is_none() {
-      want.insert(name.clone(), (name.clone(), dirs));
+      want.insert(name.clone(), (name.clone(), dirs, false));
     }
   }
 
   for name in names {
-    want.insert(name.clone(), (name.clone(), &scopes));
+    want.insert(name.clone(), (name.clone(), &scopes, true));
   }
 
   for (key, value) in refs {
     let name = value.strip_prefix(REF).filter(|x| !x.is_empty()).unwrap_or(&key).to_string();
-    want.insert(key, (name, &scopes));
+    want.insert(key, (name, &scopes, true));
   }
 
   let mut found = Vec::new();
-  for (key, (name, scopes)) in want {
+  let mut keys: BTreeMap<(String, String), bool> = BTreeMap::new();
+  for (key, (name, scopes, named)) in want {
     let scope = keychain::find(&name, scopes, &index).filter(|_| is_name(&name));
     let Some(scope) = scope else { return Err(bad(format!("{key}: no {REF}{name}"))) };
+    *keys.entry((name.clone(), scope.to_string())).or_default() |= named;
     found.push((key, (name, scope.to_string())));
   }
 
-  let keys: BTreeSet<&(String, String)> = found.iter().map(|(_, x)| x).collect();
+  let list: Vec<(String, String, bool)> =
+    keys.iter().map(|((name, scope), named)| (name.clone(), scope.clone(), *named)).collect();
+  let values = keychain::read(&list, &cmd[0])?.into_iter();
   let values: BTreeMap<&(String, String), Vec<u8>> =
-    keys.into_iter().map(|x| Ok((x, keychain::read(&x.0, &x.1)?))).collect::<io::Result<_>>()?;
+    keys.keys().zip(values).filter_map(|(x, value)| Some((x, value?))).collect();
+  // A Touch ID key of this folder's that wasn't named stays out.
+  found.retain(|(_, x)| values.contains_key(x));
+
   if !values.is_empty() {
     let program = Path::new(&cmd[0]).file_name().unwrap_or(cmd[0].as_ref()).to_string_lossy();
     let keys: Vec<(&str, &str)> = values.keys().map(|x| (x.0.as_str(), x.1.as_str())).collect();
@@ -354,10 +371,10 @@ fn dump(names: &[String]) -> io::Result<()> {
   }
 
   // Every value first: a key kc can't read stops the dump before kc load gets a part of it.
-  let mut text = String::new();
-  for (name, scope) in &keys {
-    text += &dump::line(name, scope, &keychain::read(name, scope)?);
-  }
+  let keys: Vec<(String, String)> = keys.into_iter().collect();
+  let data = keychain::read_as_saved(&keys, "kc dump")?;
+  let text: String =
+    keys.iter().zip(&data).map(|((name, scope), x)| dump::line(name, scope, x)).collect();
 
   if !keys.is_empty() {
     log::note("dump", &keys.iter().map(|(x, y)| (x.as_str(), y.as_str())).collect::<Vec<_>>());
