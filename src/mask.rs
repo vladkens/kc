@@ -1,6 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/kc
 //! A command's output with the values kc gave it masked, as `op run` masks them.
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::fs::File;
 use std::io::{self, IsTerminal, PipeReader, Read, Write};
@@ -68,6 +69,11 @@ pub fn run(mut command: Command, values: Vec<(String, Vec<u8>)>) -> io::Result<E
   }
 
   drop(streams);
+  if mask.hit.get() {
+    let _ =
+      writeln!(io::stderr(), "kc: a key in the output shows as <kc:NAME>; --no-mask keeps it");
+  }
+
   // Waited for unreaped, so its ID can't go to another process while forward may still use it.
   // SAFETY: waitid only writes to info; the default handlers are restored once it has ended.
   unsafe {
@@ -170,15 +176,18 @@ impl Stream {
   }
 }
 
-/// The values to mask with what replaces each, the longest first, so it wins over one inside it.
-struct Mask(Vec<(Vec<u8>, Vec<u8>)>);
+/// The values to mask with what replaces each, the longest first, and if one was replaced.
+struct Mask {
+  values: Vec<(Vec<u8>, Vec<u8>)>,
+  hit: Cell<bool>,
+}
 
 impl Mask {
   fn new(values: Vec<(String, Vec<u8>)>) -> Mask {
     let values = values.into_iter().filter(|(_, x)| x.len() >= MIN);
     let mut values: Vec<_> = values.map(|(k, x)| (x, format!("<kc:{k}>").into_bytes())).collect();
     values.sort_by_key(|(x, _)| Reverse(x.len()));
-    Mask(values)
+    Mask { values, hit: Cell::new(false) }
   }
 
   /// Writes `held` and `chunk` masked, keeping back what may begin a value; an empty chunk ends.
@@ -198,11 +207,12 @@ impl Mask {
     while i < x.len() {
       // Held back before a value is replaced, as it may be the start of a longer one.
       let rest = &x[i..];
-      if !end && self.0.iter().any(|(x, _)| x.len() > rest.len() && x.starts_with(rest)) {
+      if !end && self.values.iter().any(|(x, _)| x.len() > rest.len() && x.starts_with(rest)) {
         return (out, rest.len());
       }
 
-      if let Some((value, name)) = self.0.iter().find(|(x, _)| rest.starts_with(x)) {
+      if let Some((value, name)) = self.values.iter().find(|(x, _)| rest.starts_with(x)) {
+        self.hit.set(true);
         out.extend_from_slice(name);
         i += value.len();
         continue;

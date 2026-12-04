@@ -55,7 +55,7 @@ fn start(cmd: Cmd) -> io::Result<ExitCode> {
     Cmd::Copy { name, global } => copy(&name, global)?,
     Cmd::Rm { name, global } => rm(&name, global)?,
     Cmd::Ls { all } => ls(all)?,
-    Cmd::Run { names, env_file, cmd } => return run(&names, env_file.as_deref(), &cmd),
+    Cmd::Run { names, env_file, mask, cmd } => return run(&names, env_file.as_deref(), mask, &cmd),
     Cmd::Import { file } => return import(&file),
   }
 
@@ -150,7 +150,12 @@ fn ls(all: bool) -> io::Result<()> {
 }
 
 /// Runs `cmd` with the keys set: execs it, or in a pipe runs it masked and exits with its code.
-fn run(names: &[String], env_file: Option<&str>, cmd: &[String]) -> io::Result<ExitCode> {
+fn run(
+  names: &[String],
+  env_file: Option<&str>,
+  mask: bool,
+  cmd: &[String],
+) -> io::Result<ExitCode> {
   let scopes = scope::cascade(false)?;
   let dirs = &scopes[..scopes.len() - 1];
   let index = keychain::index()?;
@@ -203,7 +208,7 @@ fn run(names: &[String], env_file: Option<&str>, cmd: &[String]) -> io::Result<E
   }
 
   // A terminal is the person's to see; output to a pipe or a file, an agent's, gets masked.
-  if io::stdout().is_terminal() && io::stderr().is_terminal() {
+  if !mask || io::stdout().is_terminal() && io::stderr().is_terminal() {
     return Ok(cannot_run(&cmd[0], command.exec()));
   }
 

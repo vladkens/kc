@@ -107,7 +107,7 @@ global one; -a: in every scope.
   (
     "run",
     "\
-Usage: kc run [<name>...] [--env-file <file>] -- <cmd> [<arg>...]
+Usage: kc run [<name>...] [--env-file <file>] [--no-mask] -- <cmd> [<arg>...]
 
 Run a command with keys in its environment, each as a variable of its name:
 - every key of this folder's and its parents' scopes, not the global one, whose
@@ -117,7 +117,9 @@ Run a command with keys in its environment, each as a variable of its name:
   environment or in the env file (.env, if there is one).
 Fails before running the command if a key isn't found. Its stdout and stderr,
 when not a terminal, pass through kc with each value of 4 bytes or more
-replaced by <kc:NAME>, so a pipe or a log doesn't get the keys.
+replaced by <kc:NAME>, so a pipe or a log doesn't get the keys; kc says when it
+replaced one. --no-mask leaves the output as it is, for data such as a database
+dump or a download, where a key's value may turn up by chance.
 ",
   ),
   (
@@ -144,7 +146,7 @@ pub enum Cmd {
   Copy { name: String, global: bool },
   Rm { name: String, global: bool },
   Ls { all: bool },
-  Run { names: Vec<String>, env_file: Option<String>, cmd: Vec<String> },
+  Run { names: Vec<String>, env_file: Option<String>, mask: bool, cmd: Vec<String> },
   Import { file: String },
 }
 
@@ -178,7 +180,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> io::Result<Cmd> {
   let flags: &[&str] = match cmd.as_str() {
     "set" | "gen" | "get" | "copy" | "rm" => &["-g"],
     "ls" => &["-a", "--all"],
-    "run" => &["--env-file"],
+    "run" => &["--env-file", "--no-mask"],
     "import" => &[],
     _ => return Err(bad(format!("unknown command {cmd}: see kc help"))),
   };
@@ -253,11 +255,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> io::Result<Cmd> {
     }
     "run" => {
       if tail.is_empty() {
-        return Err(bad("usage: kc run [<name>...] [--env-file <file>] -- <cmd> [<arg>...]"));
+        let usage = "kc run [<name>...] [--env-file <file>] [--no-mask] -- <cmd> [<arg>...]";
+        return Err(bad(format!("usage: {usage}")));
       }
 
       let names = pos.iter().map(|x| name(Some(x))).collect::<io::Result<_>>()?;
-      Cmd::Run { names, env_file, cmd: tail }
+      Cmd::Run { names, env_file, mask: !set.iter().any(|x| x == "--no-mask"), cmd: tail }
     }
     _ => {
       at_most(1)?;
@@ -279,7 +282,7 @@ mod tests {
   fn run(names: &[&str], env_file: Option<&str>, cmd: &[&str]) -> Cmd {
     let names = names.iter().map(|x| x.to_string()).collect();
     let cmd = cmd.iter().map(|x| x.to_string()).collect();
-    Cmd::Run { names, env_file: env_file.map(String::from), cmd }
+    Cmd::Run { names, env_file: env_file.map(String::from), mask: true, cmd }
   }
 
   #[test]
@@ -318,6 +321,8 @@ mod tests {
     );
     assert_eq!(args("run --env-file=x.env -- env").unwrap(), run(&[], Some("x.env"), &["env"]));
     assert_eq!(args("run -- env --help").unwrap(), run(&[], None, &["env", "--help"]));
+    let unmasked = Cmd::Run { names: vec![], env_file: None, mask: false, cmd: vec!["env".into()] };
+    assert_eq!(args("run --no-mask -- env").unwrap(), unmasked);
   }
 
   #[test]
@@ -336,6 +341,7 @@ mod tests {
       "run A",
       "run --",
       "run --env-file",
+      "run --no-mask=1 -- env",
       "run 1A -- env",
       "import a b",
     ] {

@@ -25,7 +25,7 @@ kc run -- hf whoami    # hf gets HF_TOKEN in its environment
 - 🌍 Global keys for every folder (`-g`); a folder's own key of the same name wins
 - 🚀 **`kc run`** puts keys in a command's environment; `.env` files keep `kc://` references
 - 📥 `kc import` moves a `.env` file's values into the Keychain and rewrites the file
-- 🤖 **Masked in pipes and logs**: a key a command prints shows as `<kc:NAME>`
+- 🤖 **Masked in pipes and logs**: a printed key shows as `<kc:NAME>`; `--no-mask` for data
 - ⌨️ A masked prompt with stars; pastes of a few KB work, line breaks too (private keys)
 - 🎲 `kc gen` saves a random value and copies it
 - 🪶 One small Rust binary using Apple's `security`: no Keychain prompts after updates
