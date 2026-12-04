@@ -137,15 +137,16 @@ impl Mask {
     let mut out = Vec::with_capacity(x.len());
     let mut i = 0;
     while i < x.len() {
+      // Held back before a value is replaced, as it may be the start of a longer one.
       let rest = &x[i..];
+      if !end && self.0.iter().any(|(x, _)| x.len() > rest.len() && x.starts_with(rest)) {
+        return (out, rest.len());
+      }
+
       if let Some((value, name)) = self.0.iter().find(|(x, _)| rest.starts_with(x)) {
         out.extend_from_slice(name);
         i += value.len();
         continue;
-      }
-
-      if !end && self.0.iter().any(|(x, _)| x.len() > rest.len() && x.starts_with(rest)) {
-        return (out, rest.len());
       }
 
       out.push(x[i]);
@@ -202,6 +203,15 @@ mod tests {
   fn the_longest_value_wins_and_short_ones_stay() {
     let values = [("A", "abcd"), ("B", "abcdef"), ("C", "abc")];
     assert_eq!(masked(&values, &["abcdef abcd abc"]), "<kc:B> <kc:A> abc");
+  }
+
+  #[test]
+  fn a_value_that_begins_a_longer_one_waits_for_it() {
+    let values = [("A", "abcd"), ("B", "abcdefgh")];
+    assert_eq!(masked(&values, &["abcdef", "gh"]), "<kc:B>");
+    assert_eq!(masked(&values, &["ab", "cd", "efgh"]), "<kc:B>");
+    assert_eq!(masked(&values, &["abcdef", "xx"]), "<kc:A>efxx");
+    assert_eq!(masked(&values, &["abcd"]), "<kc:A>");
   }
 
   #[test]
