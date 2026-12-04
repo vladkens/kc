@@ -42,7 +42,9 @@ RCODESIGN_SHA256 := dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e60
 
 # CI's publish job runs it (vladkens/actions rust-publish) with the APPLE_CERTIFICATE (a base64
 # .p12) and APPLE_CERTIFICATE_PASSWORD secrets. Another signature than a Developer ID's fails it:
-# keys that release took over would trust it, and the next release couldn't read them.
+# keys that release took over would trust it, and the next release couldn't read them. The build
+# job's archives are untrusted (it runs dependencies' build scripts): each is packed again from
+# rust-dist's four files by name, so no member's name reaches a command line.
 pack: # kc in target/distrib's archives signed by the Developer ID, on Linux
 	test -n "$$APPLE_CERTIFICATE" || { echo "pack: APPLE_CERTIFICATE is not set"; exit 1; }
 	rm -rf target/pack && mkdir -p target/pack
@@ -52,11 +54,11 @@ pack: # kc in target/distrib's archives signed by the Developer ID, on Linux
 	umask 077 && printenv APPLE_CERTIFICATE | base64 -d > target/pack/id.p12 && \
 		printenv APPLE_CERTIFICATE_PASSWORD > target/pack/id.password
 	for f in target/distrib/kc-*.tar.gz; do \
-		rm -rf target/pack/kc && mkdir target/pack/kc && tar xzf $$f -C target/pack/kc && \
+		rm -rf target/pack/kc && mkdir target/pack/kc && tar xzf "$$f" -C target/pack/kc && \
 		target/pack/rcodesign sign --p12-file target/pack/id.p12 \
 			--p12-password-file target/pack/id.password \
 			--binary-identifier $(ID) --code-signature-flags runtime target/pack/kc/kc && \
 		target/pack/rcodesign print-signature-info target/pack/kc/kc | grep -q 'leaf\[subject.OU\]' && \
-		tar czf $$f -C target/pack/kc $$(ls target/pack/kc) || exit 1; \
+		tar czf "$$f" -C target/pack/kc LICENSE readme.md kc kc.dSYM || exit 1; \
 	done
 	rm target/pack/id.p12 target/pack/id.password
