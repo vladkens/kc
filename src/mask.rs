@@ -116,9 +116,11 @@ extern "C" fn forward(signal: i32, info: *mut libc::siginfo_t, _: *mut libc::c_v
   let keys = matches!(signal, libc::SIGINT | libc::SIGQUIT);
   // SAFETY: info is the kernel's; the calls take plain integers and only ask the kernel.
   unsafe {
-    // A terminal's key comes from its side, another session (checked: si_pid, si_code 0 as kill).
+    // A terminal's key comes from its side, another session (checked: si_pid, si_code 0 as kill),
+    // which is still there: a sender that has exited was a kill.
     let foreground = libc::tcgetpgrp(TTY.load(Ordering::Relaxed)) == libc::getpgrp();
-    let terminal = keys && foreground && libc::getsid((*info).si_pid) != libc::getsid(0);
+    let session = libc::getsid((*info).si_pid);
+    let terminal = keys && foreground && session != -1 && session != libc::getsid(0);
     if !terminal {
       libc::kill(CHILD.load(Ordering::Relaxed), signal);
     }
