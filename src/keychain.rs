@@ -43,8 +43,7 @@ pub fn find<'a>(name: &str, scopes: &'a [String], index: &Index) -> Option<&'a s
 
 pub fn read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   let mut value = copy(name, scope, false);
-  // An item without kc's creator code is one `security` saved: it moves to kc, asking nothing,
-  // when kc is signed by a team; an unsigned kc's items no later build could read.
+  // `security` saved it, with no creator code: a team-signed kc takes it over, others only read it.
   if matches!(value, Err(AUTH_FAILED)) && !marked(name, scope) {
     return if signed() { migrate(name, scope) } else { security_read(name, scope) };
   }
@@ -112,13 +111,14 @@ fn held<T>(f: impl FnOnce() -> T) -> T {
 }
 
 fn failed(action: &str, name: &str, scope: &str, status: i32) -> io::Error {
+  let label = label(name, scope);
   match status {
-    ITEM_NOT_FOUND => bad(format!("no {}", label(name, scope))),
+    ITEM_NOT_FOUND => bad(format!("no {label}")),
     INTERACTION_NOT_ALLOWED => {
       let hint = "if the keychain is locked, security unlock-keychain opens it";
-      bad(format!("cannot {action} {}: {} {hint}", label(name, scope), message(status)))
+      bad(format!("cannot {action} {label}: {} {hint}", message(status)))
     }
-    x => bad(format!("cannot {action} {}: {}", label(name, scope), message(x))),
+    x => bad(format!("cannot {action} {label}: {}", message(x))),
   }
 }
 
@@ -208,12 +208,8 @@ impl Cf {
     // SAFETY: CoreFoundation's own callbacks; pairs of live CF objects, retained by the dictionary.
     unsafe {
       let keys = &raw const kCFTypeDictionaryKeyCallBacks;
-      let dict = Self(CFDictionaryCreateMutable(
-        ptr::null(),
-        0,
-        keys,
-        &raw const kCFTypeDictionaryValueCallBacks,
-      ));
+      let values = &raw const kCFTypeDictionaryValueCallBacks;
+      let dict = Self(CFDictionaryCreateMutable(ptr::null(), 0, keys, values));
       for (key, value) in pairs {
         CFDictionarySetValue(dict.0, *key, *value);
       }
