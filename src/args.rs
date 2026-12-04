@@ -18,6 +18,8 @@ fn main_help() -> String {
     ("ls", "List the keys visible here"),
     ("run [name...] -- <cmd>", "Run a command with the keys in its environment"),
     ("import [file]", "Move a .env file's values into the Keychain"),
+    ("dump [name...]", "Write keys to a pipe, for kc load on another Mac"),
+    ("load", "Save the keys kc dump wrote"),
   ];
   let cmds: Vec<String> =
     cmds.iter().map(|(x, what)| format!("  {} {what}", c(&format!("{x:<22}")))).collect();
@@ -141,6 +143,35 @@ the file: values with line breaks, escapes or $ (they would change), and keys
 already in this scope or twice in the file (kc rm a key to import it).
 ",
   ),
+  (
+    "dump",
+    "\
+Usage: kc dump [<name>...]
+
+Write every key, or each <name> in every scope it is in, to stdout for kc load
+to save on another Mac (kc help load has the ssh command). Refused when stdout
+is a terminal. A key is a line with its scope and value in hex, which isn't
+encryption: keep it in a pipe, not in a file. A key kc can't read stops the
+dump before a line is written.
+",
+  ),
+  (
+    "load",
+    "\
+Usage: kc load
+
+Save the keys kc dump wrote, read from stdin, each in its scope: a folder in
+the home folder is the same folder in this Mac's home, global stays global.
+A key already there is listed as skipped and stays (kc rm it to load it). If a
+line isn't kc dump's, nothing is saved.
+
+Over ssh, the other Mac's keychain is locked: unlock it in the same session,
+security unlock-keychain takes the login password as stdin's first line. Give
+kc's path too, as ssh's PATH has no Homebrew. With m2's password in kc:
+  sh -c 'kc get -g M2_PASSWORD; echo; kc dump' |
+    ssh m2 'security unlock-keychain && /opt/homebrew/bin/kc load'
+",
+  ),
 ];
 
 #[derive(Debug, PartialEq)]
@@ -155,6 +186,8 @@ pub enum Cmd {
   Ls { all: bool },
   Run { names: Vec<String>, env_file: Option<String>, mask: bool, cmd: Vec<String> },
   Import { file: String },
+  Dump { names: Vec<String> },
+  Load,
 }
 
 pub fn help(cmd: Option<&str>) -> String {
@@ -188,7 +221,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> io::Result<Cmd> {
     "set" | "gen" | "get" | "copy" | "rm" => &["-g"],
     "ls" => &["-a", "--all"],
     "run" => &["--env-file", "--no-mask"],
-    "import" => &[],
+    "import" | "dump" | "load" => &[],
     _ => return Err(bad(format!("unknown command {cmd}: see kc help"))),
   };
 
@@ -269,6 +302,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> io::Result<Cmd> {
       let names = pos.iter().map(|x| name(Some(x))).collect::<io::Result<_>>()?;
       Cmd::Run { names, env_file, mask: !set.iter().any(|x| x == "--no-mask"), cmd: tail }
     }
+    "dump" => Cmd::Dump { names: pos.iter().map(|x| name(Some(x))).collect::<io::Result<_>>()? },
+    "load" => {
+      at_most(0)?;
+      Cmd::Load
+    }
     _ => {
       at_most(1)?;
       Cmd::Import { file: pos.first().cloned().unwrap_or(".env".into()) }
@@ -316,6 +354,9 @@ mod tests {
     assert_eq!(args("ls --all").unwrap(), Cmd::Ls { all: true });
     assert_eq!(args("import").unwrap(), Cmd::Import { file: ".env".into() });
     assert_eq!(args("import a.env").unwrap(), Cmd::Import { file: "a.env".into() });
+    assert_eq!(args("dump").unwrap(), Cmd::Dump { names: vec![] });
+    assert_eq!(args("dump A B").unwrap(), Cmd::Dump { names: vec!["A".into(), "B".into()] });
+    assert_eq!(args("load").unwrap(), Cmd::Load);
   }
 
   #[test]
@@ -351,6 +392,9 @@ mod tests {
       "run --no-mask=1 -- env",
       "run 1A -- env",
       "import a b",
+      "dump -g",
+      "dump a-b",
+      "load A",
     ] {
       assert!(args(x).is_err(), "{x}");
     }
@@ -385,7 +429,7 @@ mod tests {
 
   #[test]
   fn every_command_has_help() {
-    for x in ["set", "gen", "get", "copy", "rm", "ls", "run", "import"] {
+    for x in ["set", "gen", "get", "copy", "rm", "ls", "run", "import", "dump", "load"] {
       assert!(plain(&help(Some(x))).starts_with(&format!("Usage: kc {x}")), "{x}");
       assert!(plain(&help(None)).contains(&format!("\n  {x} ")), "{x}");
     }
