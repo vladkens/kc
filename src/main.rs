@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -80,9 +81,11 @@ pub fn is_name(x: &str) -> bool {
 fn set(name: &str, global: bool) -> io::Result<()> {
   let scope = scope::here(global)?;
   let label = keychain::label(name, &scope);
-  let value = match io::stdin().is_terminal() {
-    true => prompt::secret(&format!("{label}: "))?,
-    false => Some(piped(io::stdin().lock()).map_err(|e| bad(format!("{label} not saved: {e}")))?),
+  // A pipe or a file holds the value; a terminal, /dev/null (xargs, launchers) or none: the prompt.
+  let data = fs::metadata("/dev/stdin").is_ok_and(|x| !x.file_type().is_char_device());
+  let value = match data {
+    true => Some(piped(io::stdin().lock()).map_err(|e| bad(format!("{label} not saved: {e}")))?),
+    false => prompt::secret(&format!("{label}: "))?,
   };
 
   let Some(value) = value.filter(|x| !x.is_empty()) else {
@@ -110,6 +113,7 @@ fn piped(input: impl Read) -> io::Result<Vec<u8>> {
   if let Some(x) = value.strip_suffix(b"\n")
     && !x.contains(&b'\n')
   {
+    let x = x.strip_suffix(b"\r").unwrap_or(x);
     value.truncate(x.len());
   }
 
@@ -348,6 +352,7 @@ mod tests {
     let cases: &[(&[u8], &[u8])] = &[
       (b"tok", b"tok"),
       (b"tok\n", b"tok"),
+      (b"tok\r\n", b"tok"),
       (b"tok\n\n", b"tok\n\n"),
       (b"\n", b""),
       (b"", b""),

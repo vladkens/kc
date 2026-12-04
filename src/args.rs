@@ -57,7 +57,7 @@ one with -g, in place of one there. The value is read from the terminal and
 shown as stars; a pasted one may span lines. Enter saves, Ctrl+U clears, Ctrl+C
 cancels.
 
-When stdin isn't a terminal, the value is read from it as it is, but for the
+When stdin is a pipe or a file, the value is read from it as it is, but for the
 newline ending a one-line value: kc set SSH_KEY < ~/.ssh/id_ed25519. A binary
 value is refused, since a variable can't hold it: base64 it, as with
 base64 -i cert.p12 | kc set CERT, and decode it where it is used.
