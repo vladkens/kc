@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use std::{env, mem, ptr, slice, thread};
 
-use crate::{bad, is_name};
+use crate::{bad, is_name, touchid};
 
 const SECURITY: &str = "/usr/bin/security";
 // errSecItemNotFound, as security's exit code.
@@ -55,7 +55,26 @@ pub fn find<'a>(name: &str, scopes: &'a [String], index: &Index) -> Option<&'a s
   scopes.iter().find(|x| index.contains(&key(x))).map(String::as_str)
 }
 
-pub fn read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
+/// The values of `keys`, each (name, scope), for `program`: a key saved with Touch ID asks the
+/// person first, once for all of them.
+pub fn read(keys: &[(String, String)], program: &str) -> io::Result<Vec<Vec<u8>>> {
+  let data =
+    keys.iter().map(|(name, scope)| stored(name, scope)).collect::<io::Result<Vec<_>>>()?;
+  let marked: Vec<String> = keys
+    .iter()
+    .zip(&data)
+    .filter(|(_, x)| touchid::unmark(x).is_some())
+    .map(|((name, scope), _)| label(name, scope))
+    .collect();
+  if !marked.is_empty() {
+    touchid::ask(&format!("read {} for {program}", marked.join(", ")))?;
+  }
+
+  Ok(data.into_iter().map(|x| touchid::unmark(&x).map(<[u8]>::to_vec).unwrap_or(x)).collect())
+}
+
+/// A key's data as saved, a Touch ID mark and all.
+fn stored(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   let mut value = copy(name, scope, false);
   // `security` saved it, with no creator code: a team-signed kc takes it over, others only read it.
   if matches!(value, Err(AUTH_FAILED)) && !marked(name, scope) {
@@ -128,7 +147,7 @@ fn migrate(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   }
 
   if marked(name, scope) {
-    return read(name, scope);
+    return stored(name, scope);
   }
 
   let value = security_read(name, scope)?;

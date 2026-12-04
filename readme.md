@@ -28,6 +28,7 @@ kc run -- hf whoami    # hf gets HF_TOKEN in its environment
 - 🤖 **Masked in pipes and logs**: a printed key shows as `<kc:NAME>`; `--no-mask` for data
 - ⌨️ A masked prompt with stars; pastes of a few KB work, line breaks too (private keys)
 - 🎲 `kc gen` saves a random value and copies it
+- 👆 `kc set --touch-id`: kc asks for Touch ID before it reads the key, as for a certificate
 - 🪶 One small signed binary: the Keychain gives keys to kc alone, other apps ask you first
 
 Requires macOS.
