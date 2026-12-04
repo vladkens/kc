@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 /// Values shorter than this stay as they are: masking them would garble the output.
 const MIN: usize = 4;
 
-/// Milliseconds of quiet after which what may begin a value goes out, so a prompt shows.
+/// Milliseconds of quiet after which a prompt's last letters, held back as a value's start, go out.
 const IDLE: i32 = 100;
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
@@ -135,7 +135,7 @@ fn pump(mask: &Mask, streams: &mut Vec<Stream>, pid: Option<i32>) -> bool {
   let mut chunk = [0; 8192];
   while !streams.is_empty() {
     let ended = pid.is_some_and(exited);
-    let held = streams.iter().any(|x| !x.held.is_empty());
+    let held = streams.iter().any(Stream::short);
     let wait = match (pid, ended) {
       (_, true) => 0,
       (None, _) if !held => -1,
@@ -147,7 +147,7 @@ fn pump(mask: &Mask, streams: &mut Vec<Stream>, pid: Option<i32>) -> bool {
     // SAFETY: poll writes only to the fds.len() entries of fds.
     let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
     if n == 0 {
-      streams.retain_mut(|x| x.held.is_empty() || x.write(mask, &[]));
+      streams.retain_mut(|x| !x.short() || x.write(mask, &[]));
     }
 
     if ended && n == 0 {
@@ -172,6 +172,11 @@ struct Stream {
 }
 
 impl Stream {
+  /// Whether what's held back is too short to tell a key, the end of a prompt more likely.
+  fn short(&self) -> bool {
+    (1..MIN).contains(&self.held.len())
+  }
+
   /// Reads what's there and passes it on masked; false once the pipe or the output is closed.
   fn pass(&mut self, mask: &Mask, chunk: &mut [u8]) -> bool {
     let n = match self.from.read(chunk) {
