@@ -55,22 +55,17 @@ pub fn read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   value.map_err(|x| failed("read", name, scope, x))
 }
 
-/// Saves `value` over one there; one kc can't read is replaced, so the new one is kc's own.
+/// Saves `value` as a new item in place of one there: an update keeps the old item's access list.
 pub fn store(name: &str, scope: &str, value: &[u8]) -> io::Result<()> {
   let mut status = add(name, scope, value);
-  if status == DUPLICATE && copy(name, scope, false).is_ok() {
-    let data = Cf::data(value);
-    // SAFETY: two dictionaries of CF objects alive for the call.
-    status =
-      unsafe { SecItemUpdate(item(name, scope, &[]).0, Cf::dict(&[(kSecValueData, data.0)]).0) };
-  } else if status == DUPLICATE {
+  if status == DUPLICATE {
     delete(name, scope)?;
     status = add(name, scope, value);
   }
 
   match status {
     0 => Ok(()),
-    x => Err(bad(format!("{} not saved: {}", label(name, scope), message(x)))),
+    x => Err(failed("save", name, scope, x)),
   }
 }
 
@@ -146,7 +141,6 @@ unsafe extern "C" {
   static kSecReturnData: Ref;
   fn SecItemAdd(attrs: Ref, result: *mut Ref) -> i32;
   fn SecItemCopyMatching(query: Ref, result: *mut Ref) -> i32;
-  fn SecItemUpdate(query: Ref, attrs: Ref) -> i32;
   fn SecItemDelete(query: Ref) -> i32;
   fn SecKeychainSetUserInteractionAllowed(allowed: bool) -> i32;
   fn SecCopyErrorMessageString(status: i32, reserved: Ref) -> Ref;
