@@ -87,7 +87,11 @@ pub fn delete(name: &str, scope: &str) -> io::Result<()> {
 fn migrate(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   let value = security_read(name, scope)?;
   held(|| {
-    security_delete(name, scope)?;
+    // Another kc moving it at the same time leaves it kc's own.
+    if let Err(e) = security_delete(name, scope) {
+      return copy(name, scope, false).map_err(|_| e);
+    }
+
     if add(name, scope, &value) != 0 {
       let lost = format!("{} lost while moving it to kc, kc set it again", label(name, scope));
       security_store(name, scope, &value).map_err(|_| bad(lost))?;
