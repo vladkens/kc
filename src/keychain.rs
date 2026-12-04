@@ -6,11 +6,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, c_void};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::{env, mem, ptr, slice};
+use std::time::Duration;
+use std::{env, mem, ptr, slice, thread};
 
 use crate::{bad, is_name};
 
@@ -116,11 +117,18 @@ pub fn delete(name: &str, scope: &str) -> io::Result<()> {
 /// Moves an item `security` saved to kc: read and deleted through it, then saved by kc.
 fn migrate(name: &str, scope: &str) -> io::Result<Vec<u8>> {
   // One kc at a time: `security` on an item another kc moved meanwhile would ask for the login
-  // password. The lock is on kc's own file, which needs no folder kc can write to.
-  let lock = File::open(env::current_exe()?)?;
-  lock.lock()?;
+  // password. The lock is on kc's own file, which needs no folder kc can write to; kc goes on
+  // without it after 5 s, or when it can't take one.
+  let lock = env::current_exe().and_then(File::open).ok();
+  for _ in 0..50 {
+    match lock.as_ref().map(File::try_lock) {
+      Some(Err(TryLockError::WouldBlock)) => thread::sleep(Duration::from_millis(100)),
+      _ => break,
+    }
+  }
+
   if marked(name, scope) {
-    return copy(name, scope, false).map_err(|x| failed("read", name, scope, x));
+    return read(name, scope);
   }
 
   let value = security_read(name, scope)?;
