@@ -47,8 +47,8 @@ pub fn read(name: &str, scope: &str) -> io::Result<Vec<u8>> {
     return migrate(name, scope);
   }
 
-  // Another build of kc saved it, or the keychain is locked: macOS asks the person.
-  if matches!(value, Err(AUTH_FAILED | INTERACTION_NOT_ALLOWED)) {
+  // Another build of kc saved it: macOS asks the person.
+  if matches!(value, Err(AUTH_FAILED)) {
     value = copy(name, scope, true);
   }
 
@@ -94,6 +94,10 @@ fn migrate(name: &str, scope: &str) -> io::Result<Vec<u8>> {
 fn failed(action: &str, name: &str, scope: &str, status: i32) -> io::Error {
   match status {
     ITEM_NOT_FOUND => bad(format!("no {}", label(name, scope))),
+    INTERACTION_NOT_ALLOWED => {
+      let hint = "if the keychain is locked, security unlock-keychain opens it";
+      bad(format!("cannot {action} {}: {} {hint}", label(name, scope), message(status)))
+    }
     x => bad(format!("cannot {action} {}: {}", label(name, scope), message(x))),
   }
 }
