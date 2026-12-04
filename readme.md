@@ -10,7 +10,7 @@
 
 </div>
 
-kc keeps API tokens and keys in your Mac's login Keychain instead of plain `.env` files, each saved for a project folder or for every folder, and runs commands with them as environment variables. No secret sits in a file, your shell history or a coding agent's chat.
+kc keeps API tokens and keys in your Mac's login Keychain instead of plain `.env` files, each saved for a project folder or for every folder, and runs commands with them as environment variables. No secret sits in a file or your shell history, and a command that prints one shows `<kc:NAME>` when its output goes to a pipe or a file, not a terminal.
 
 ```sh
 brew install vladkens/tap/kc
@@ -25,7 +25,7 @@ kc run -- hf whoami    # hf gets HF_TOKEN in its environment
 - 🌍 Global keys for every folder (`-g`); a folder's own key of the same name wins
 - 🚀 **`kc run`** puts keys in a command's environment; `.env` files keep `kc://` references
 - 📥 `kc import` moves a `.env` file's values into the Keychain and rewrites the file
-- 🤖 **Out of sight**: `kc get` writes only to a pipe, never to a terminal an agent reads
+- 🤖 **Masked in pipes and logs**: a printed key shows as `<kc:NAME>`; `--no-mask` for data
 - ⌨️ A masked prompt with stars; pastes of a few KB work, line breaks too (private keys)
 - 🎲 `kc gen` saves a random value and copies it
 - 🪶 One small Rust binary using Apple's `security`: no Keychain prompts after updates
@@ -52,7 +52,7 @@ kc set OPENAI_API_KEY            # this folder's scope; -g: the global one
 kc ls                            # the keys visible here and their scopes
 kc run -- npm run dev            # this folder's keys in the environment
 kc run GH_TOKEN -- gh repo list  # a global key, by name
-kc get OPENAI_API_KEY | wc -c    # the value to a pipe
+kc get OPENAI_API_KEY | wc -c    # the value to a pipe, never to the screen
 kc import                        # .env's values into the Keychain
 ```
 

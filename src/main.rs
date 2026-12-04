@@ -7,6 +7,7 @@
 mod args;
 mod dotenv;
 mod keychain;
+mod mask;
 mod prompt;
 mod scope;
 
@@ -14,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::{env, fs};
@@ -54,7 +55,7 @@ fn start(cmd: Cmd) -> io::Result<ExitCode> {
     Cmd::Copy { name, global } => copy(&name, global)?,
     Cmd::Rm { name, global } => rm(&name, global)?,
     Cmd::Ls { all } => ls(all)?,
-    Cmd::Run { names, env_file, cmd } => return run(&names, env_file.as_deref(), &cmd),
+    Cmd::Run { names, env_file, mask, cmd } => return run(&names, env_file.as_deref(), mask, &cmd),
     Cmd::Import { file } => return import(&file),
   }
 
@@ -148,8 +149,13 @@ fn ls(all: bool) -> io::Result<()> {
   Ok(())
 }
 
-/// Execs `cmd` with the keys set; returns only when it can't run it.
-fn run(names: &[String], env_file: Option<&str>, cmd: &[String]) -> io::Result<ExitCode> {
+/// Runs `cmd` with the keys set: execs it, or in a pipe runs it masked and exits with its code.
+fn run(
+  names: &[String],
+  env_file: Option<&str>,
+  mask: bool,
+  cmd: &[String],
+) -> io::Result<ExitCode> {
   let scopes = scope::cascade(false)?;
   let dirs = &scopes[..scopes.len() - 1];
   let index = keychain::index()?;
@@ -201,14 +207,42 @@ fn run(names: &[String], env_file: Option<&str>, cmd: &[String]) -> io::Result<E
     command.env(key, OsStr::from_bytes(&values[x]));
   }
 
-  let e = command.exec();
-  if e.kind() == io::ErrorKind::NotFound {
-    eprintln!("kc: {}: command not found", cmd[0]);
-    return Ok(ExitCode::from(127));
+  // A terminal is the person's to see; output to a pipe or a file, an agent's, gets masked.
+  if !mask || io::stdout().is_terminal() && io::stderr().is_terminal() {
+    return Ok(cannot_run(&cmd[0], command.exec()));
   }
 
-  eprintln!("kc: cannot run {}: {e}", cmd[0]);
-  Ok(ExitCode::from(126))
+  let values = found.iter().map(|(key, x)| (key.clone(), values[x].clone())).collect();
+  let status = match mask::run(command, values) {
+    Ok(x) => x,
+    Err(e) => return Ok(cannot_run(&cmd[0], e)),
+  };
+
+  // Not a signal that dumps core: it would leave a crash report or a core file of kc, keys in it.
+  use libc::{SIGABRT, SIGBUS, SIGEMT, SIGFPE, SIGILL, SIGQUIT, SIGSEGV, SIGSYS, SIGTRAP};
+  let core = [SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGEMT, SIGFPE, SIGBUS, SIGSEGV, SIGSYS];
+  // A command ended by a signal ends kc by it too, as with exec, so a shell loop stops on Ctrl+C.
+  if let Some(x) = status.signal().filter(|x| !core.contains(x)) {
+    // SAFETY: the signal's default action, which ends kc; 128 + the signal if it doesn't.
+    unsafe {
+      libc::signal(x, libc::SIG_DFL);
+      libc::raise(x);
+    }
+  }
+
+  let code = status.code().or(status.signal().map(|x| 128 + x)).unwrap_or(1);
+  Ok(ExitCode::from(code.clamp(0, 255) as u8))
+}
+
+/// Reports a command kc can't run, with a shell's codes: 127 if it isn't found, else 126.
+fn cannot_run(cmd: &str, e: io::Error) -> ExitCode {
+  if e.kind() == io::ErrorKind::NotFound {
+    eprintln!("kc: {cmd}: command not found");
+    return ExitCode::from(127);
+  }
+
+  eprintln!("kc: cannot run {cmd}: {e}");
+  ExitCode::from(126)
 }
 
 /// Saves a file's values in this folder's scope and puts `kc://KEY` in their place.
