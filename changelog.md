@@ -1,3 +1,24 @@
+## v0.2.0 – 2026-12-07
+
+### Features
+
+- Added `kc set --touch-id`: kc asks for Touch ID, or the login password, before it reads such a key, and `kc run` sets it only when it is named or referenced (#9)
+- Added `kc dump` and `kc load`, which move keys to another Mac through a pipe, such as over ssh, with no file in between; a Touch ID key asks before the dump and stays one there (#8, #9)
+- Added values from stdin to `kc set`, from a pipe or a file, as they are but for the newline ending a one-line value; a binary value is refused with a hint to base64 it (#7)
+- Added a log of each key kc reads or changes, when and from which programs, never its value, in `~/Library/Logs/kc.log` (#10)
+
+### Fixes
+
+- Fixed saving into a locked keychain over ssh failing without the hint to unlock it (#8)
+
+### Improvements
+
+- Improved the release binary's hardening with macOS 26's Enhanced Security; older macOS ignores it (#11)
+
+**Full Changelog**: https://github.com/vladkens/kc/compare/v0.1.0...v0.2.0
+
+---
+
 ## v0.1.0 – 2026-12-04
 
 ### Features
