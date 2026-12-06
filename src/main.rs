@@ -7,6 +7,7 @@
 mod args;
 mod dotenv;
 mod keychain;
+mod log;
 mod mask;
 mod prompt;
 mod scope;
@@ -80,6 +81,7 @@ fn set(name: &str, global: bool) -> io::Result<()> {
   let Some(value) = value else { return Err(bad(format!("{label} not saved"))) };
 
   keychain::store(name, &scope, &value)?;
+  log::note("set", &[(name, &scope)]);
   println!("{label} saved");
   Ok(())
 }
@@ -95,6 +97,7 @@ fn generate(name: &str, length: usize, global: bool) -> io::Result<()> {
   let random = || unsafe { libc::arc4random_uniform(ALPHABET.len() as u32) } as usize;
   let value: Vec<u8> = (0..length).map(|_| ALPHABET[random()]).collect();
   keychain::store(name, &scope, &value)?;
+  log::note("gen", &[(name, &scope)]);
   pbcopy(&value)?;
   println!("{label} saved and copied");
   Ok(())
@@ -114,7 +117,8 @@ fn get(name: &str, global: bool) -> io::Result<()> {
     return Err(bad(format!("not printing a secret to the terminal, use {hint}")));
   }
 
-  let (_, value) = lookup(name, global)?;
+  let (scope, value) = lookup(name, global)?;
+  log::note("get", &[(name, &scope)]);
   let mut out = io::stdout().lock();
   out.write_all(&value)?;
   out.flush()
@@ -122,6 +126,7 @@ fn get(name: &str, global: bool) -> io::Result<()> {
 
 fn copy(name: &str, global: bool) -> io::Result<()> {
   let (scope, value) = lookup(name, global)?;
+  log::note("copy", &[(name, &scope)]);
   pbcopy(&value)?;
   println!("{} copied", keychain::label(name, &scope));
   Ok(())
@@ -130,6 +135,7 @@ fn copy(name: &str, global: bool) -> io::Result<()> {
 fn rm(name: &str, global: bool) -> io::Result<()> {
   let scope = scope::here(global)?;
   keychain::delete(name, &scope)?;
+  log::note("rm", &[(name, &scope)]);
   println!("{} deleted", keychain::label(name, &scope));
   Ok(())
 }
@@ -200,6 +206,11 @@ fn run(
   let keys: BTreeSet<&(String, String)> = found.iter().map(|(_, x)| x).collect();
   let values: BTreeMap<&(String, String), Vec<u8>> =
     keys.into_iter().map(|x| Ok((x, keychain::read(&x.0, &x.1)?))).collect::<io::Result<_>>()?;
+  if !values.is_empty() {
+    let program = Path::new(&cmd[0]).file_name().unwrap_or(cmd[0].as_ref()).to_string_lossy();
+    let keys: Vec<(&str, &str)> = values.keys().map(|x| (x.0.as_str(), x.1.as_str())).collect();
+    log::note(&format!("run {program}"), &keys);
+  }
 
   let mut command = Command::new(&cmd[0]);
   command.args(&cmd[1..]);
@@ -271,6 +282,8 @@ fn import(file: &str) -> io::Result<ExitCode> {
   }
 
   if !imported.is_empty() {
+    let keys: Vec<(&str, &str)> = imported.iter().map(|x| (x.as_str(), scope.as_str())).collect();
+    log::note("import", &keys);
     dotenv::save(&path, &lines)?;
     println!("imported into {scope}: {}", imported.join(", "));
   }
