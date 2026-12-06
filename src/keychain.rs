@@ -60,7 +60,8 @@ pub fn find<'a>(name: &str, scopes: &'a [String], index: &Index) -> Option<&'a s
 pub fn read(keys: &[(String, String, bool)], program: &str) -> io::Result<Vec<Option<Vec<u8>>>> {
   let data =
     keys.iter().map(|(name, scope, _)| stored(name, scope)).collect::<io::Result<Vec<_>>>()?;
-  let marked = keys.iter().zip(&data).filter(|((_, _, named), x)| *named && is_marked(x));
+  let marked =
+    keys.iter().zip(&data).filter(|((_, _, named), x)| *named && touchid::unmark(x).is_some());
   confirm(marked.map(|((name, scope, _), _)| label(name, scope)).collect(), program)?;
 
   let values = keys.iter().zip(data).map(|((_, _, named), x)| match touchid::unmark(&x) {
@@ -77,13 +78,9 @@ pub fn read(keys: &[(String, String, bool)], program: &str) -> io::Result<Vec<Op
 pub fn read_as_saved(keys: &[(String, String)], program: &str) -> io::Result<Vec<Vec<u8>>> {
   let data =
     keys.iter().map(|(name, scope)| stored(name, scope)).collect::<io::Result<Vec<_>>>()?;
-  let marked = keys.iter().zip(&data).filter(|(_, x)| is_marked(x));
+  let marked = keys.iter().zip(&data).filter(|(_, x)| touchid::unmark(x).is_some());
   confirm(marked.map(|((name, scope), _)| label(name, scope)).collect(), program)?;
   Ok(data)
-}
-
-fn is_marked(data: &[u8]) -> bool {
-  touchid::unmark(data).is_some()
 }
 
 /// Asks the person to let `program` read the `marked` keys, if there are any.
