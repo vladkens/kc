@@ -3,10 +3,12 @@
 //! with the time, the command, the keys and the processes that started kc. Any program of the
 //! person's can rewrite it: it shows what happened, it doesn't prove it.
 
+use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+use crate::bad;
 
 /// The size at which the log moves to `kc.old.log`, in place of an older one.
 const MAX: u64 = 1 << 20;
@@ -24,14 +26,25 @@ pub fn note(action: &str, keys: &[(&str, &str)]) {
 }
 
 fn write(line: &str) -> io::Result<()> {
-  let Some(home) = std::env::var_os("HOME") else { return Ok(()) };
-  let dir = PathBuf::from(home).join("Library/Logs");
+  let dir = env::home_dir().ok_or_else(|| bad("no home folder"))?.join("Library/Logs");
   let path = dir.join("kc.log");
-  if fs::metadata(&path).is_ok_and(|x| x.len() > MAX) {
+  let open = || OpenOptions::new().create(true).append(true).mode(0o600).open(&path);
+  // Locked while it may move, so two kc at once don't both move it, the second the new one.
+  let mut file = loop {
+    let file = open()?;
+    file.lock()?;
+    // Another kc may have moved it while this one waited: then the file at the path is new.
+    match fs::metadata(&path) {
+      Ok(x) if x.ino() == file.metadata()?.ino() => break file,
+      _ => continue,
+    }
+  };
+
+  if file.metadata()?.len() > MAX {
     fs::rename(&path, dir.join("kc.old.log"))?;
+    file = open()?;
   }
 
-  let mut file = OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
   // One write, so lines of two kc at once don't mix.
   file.write_all(format!("{line}\n").as_bytes())
 }
