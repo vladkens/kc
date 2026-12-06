@@ -4,6 +4,9 @@ LINT := uv run --script https://raw.githubusercontent.com/vladkens/lint/main/rus
 CARGO_FLAGS := --release --locked
 # The signature's identifier, as make build and pack sign: kc's items trust it and the team.
 ID := me.vladkens.kc
+# macOS 26's Enhanced Security, as make build and pack sign: a hardened heap, read-only dyld state
+# and checks on the libraries loaded and the Mach messages received. Older systems ignore it.
+ENT := kc.entitlements
 
 prepare:
 	cargo +nightly fmt
@@ -23,7 +26,7 @@ test:
 build:
 	cargo build $(CARGO_FLAGS)
 	if security find-identity -v -p codesigning | grep -q "Developer ID Application"; then \
-		codesign -f -s "Developer ID Application" -o runtime -i $(ID) --timestamp=none target/release/kc; \
+		codesign -f -s "Developer ID Application" -o runtime -i $(ID) --entitlements $(ENT) --timestamp=none target/release/kc; \
 	fi
 	ls -lh target/release/kc
 
@@ -45,6 +48,6 @@ clean:
 pack: # kc in target/distrib's archives signed by the Developer ID, with shipo sign
 	for f in target/distrib/kc-*.tar.gz; do \
 		rm -rf target/pack && mkdir -p target/pack && tar xzf "$$f" -C target/pack && \
-		shipo sign target/pack/kc --id $(ID) && \
+		shipo sign target/pack/kc --id $(ID) --entitlements $(ENT) && \
 		tar czf "$$f" -C target/pack LICENSE readme.md kc kc.dSYM || exit 1; \
 	done
