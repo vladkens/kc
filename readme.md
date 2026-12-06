@@ -25,6 +25,7 @@ kc run -- hf whoami    # hf gets HF_TOKEN in its environment
 - 🌍 Global keys for every folder (`-g`); a folder's own key of the same name wins
 - 🚀 **`kc run`** puts keys in a command's environment; `.env` files keep `kc://` references
 - 📥 `kc import` moves a `.env` file's values into the Keychain and rewrites the file
+- 🚚 `kc dump` and `kc load` move keys to another Mac over ssh, through a pipe, not a file
 - 🤖 **Masked in pipes and logs**: a printed key shows as `<kc:NAME>`; `--no-mask` for data
 - ⌨️ A masked prompt with stars, pasted line breaks too (private keys); or a file or a pipe
 - 🎲 `kc gen` saves a random value and copies it
