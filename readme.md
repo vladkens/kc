@@ -29,7 +29,7 @@ kc run -- hf whoami    # hf gets HF_TOKEN in its environment
 - ⌨️ A masked prompt with stars, pasted line breaks too (private keys); or a file or a pipe
 - 🎲 `kc gen` saves a random value and copies it
 - 📜 **A log** of each key read or changed, when and from which programs, never its value
-- 🪶 One small signed binary: the Keychain gives keys to kc alone, other apps ask you first
+- 🪶 One small signed binary, hardened: the Keychain gives keys to kc alone, others ask first
 
 Requires macOS.
 
