@@ -2,7 +2,7 @@
 //! kc: secrets in the macOS Keychain per project folder, run into commands as environment
 //! variables. The Keychain is reached through Security.framework (`keychain.rs`), a key's scope
 //! is a folder or global (`scope.rs`), `.env` files hold `kc://` references (`dotenv.rs`), and
-//! `set` reads a value masked (`prompt.rs`).
+//! `set` reads a value masked (`prompt.rs`) or from stdin.
 
 mod args;
 mod dotenv;
@@ -13,8 +13,9 @@ mod scope;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -26,6 +27,10 @@ use args::Cmd;
 const REF: &str = "kc://";
 
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// The longest value `set` reads from a pipe: macOS's `ARG_MAX`, which a command's arguments and
+/// environment share, so a longer value can't be run.
+const VALUE_MAX: usize = 1 << 20;
 
 fn main() -> ExitCode {
   let cmd = match args::parse(env::args().skip(1)) {
@@ -76,12 +81,43 @@ pub fn is_name(x: &str) -> bool {
 fn set(name: &str, global: bool) -> io::Result<()> {
   let scope = scope::here(global)?;
   let label = keychain::label(name, &scope);
-  let value = prompt::secret(&format!("{label}: "))?.filter(|x| !x.is_empty());
-  let Some(value) = value else { return Err(bad(format!("{label} not saved"))) };
+  // A pipe or a file holds the value; a terminal, /dev/null (xargs, launchers) or none: the prompt.
+  let data = fs::metadata("/dev/stdin").is_ok_and(|x| !x.file_type().is_char_device());
+  let value = match data {
+    true => Some(piped(io::stdin().lock()).map_err(|e| bad(format!("{label} not saved: {e}")))?),
+    false => prompt::secret(&format!("{label}: "))?,
+  };
+
+  let Some(value) = value.filter(|x| !x.is_empty()) else {
+    return Err(bad(format!("{label} not saved")));
+  };
 
   keychain::store(name, &scope, &value)?;
   println!("{label} saved");
   Ok(())
+}
+
+/// A value from a pipe or a file, as it is but for a one-line value's newline, as `echo` ends it.
+fn piped(input: impl Read) -> io::Result<Vec<u8>> {
+  let mut value = Vec::new();
+  input.take(VALUE_MAX as u64 + 1).read_to_end(&mut value)?;
+  if value.len() > VALUE_MAX {
+    return Err(bad(format!("longer than {VALUE_MAX} bytes")));
+  }
+
+  // A variable's value ends at a NUL byte, so a command would get part of it.
+  if value.contains(&0) {
+    return Err(bad("binary, base64 it (base64 -i <file> | kc set <name>)"));
+  }
+
+  if let Some(x) = value.strip_suffix(b"\n")
+    && !x.contains(&b'\n')
+  {
+    let x = x.strip_suffix(b"\r").unwrap_or(x);
+    value.truncate(x.len());
+  }
+
+  Ok(value)
 }
 
 fn generate(name: &str, length: usize, global: bool) -> io::Result<()> {
@@ -309,5 +345,29 @@ mod tests {
     for x in ["", "1A", "A-B", "A B", "Ä"] {
       assert!(!is_name(x), "{x}");
     }
+  }
+
+  #[test]
+  fn values_piped() {
+    let cases: &[(&[u8], &[u8])] = &[
+      (b"tok", b"tok"),
+      (b"tok\n", b"tok"),
+      (b"tok\r\n", b"tok"),
+      (b"tok\n\n", b"tok\n\n"),
+      (b"\n", b""),
+      (b"", b""),
+      (
+        b"-----BEGIN KEY-----\nabc\n-----END KEY-----\n",
+        b"-----BEGIN KEY-----\nabc\n-----END KEY-----\n",
+      ),
+      (b"a\r\nb", b"a\r\nb"),
+    ];
+    for (input, value) in cases {
+      assert_eq!(piped(*input).unwrap(), *value, "{input:?}");
+    }
+
+    assert_eq!(piped(&[b'x'; VALUE_MAX][..]).unwrap().len(), VALUE_MAX);
+    assert!(piped(&[b'x'; VALUE_MAX + 1][..]).unwrap_err().to_string().contains("longer"));
+    assert!(piped(&b"a\0b"[..]).unwrap_err().to_string().contains("base64"));
   }
 }
