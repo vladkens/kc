@@ -28,6 +28,7 @@ kc run -- hf whoami    # hf gets HF_TOKEN in its environment
 - 🤖 **Masked in pipes and logs**: a printed key shows as `<kc:NAME>`; `--no-mask` for data
 - ⌨️ A masked prompt with stars, pasted line breaks too (private keys); or a file or a pipe
 - 🎲 `kc gen` saves a random value and copies it
+- 📜 **A log** of each key read or changed, when and from which programs, never its value
 - 🪶 One small signed binary: the Keychain gives keys to kc alone, other apps ask you first
 
 Requires macOS.

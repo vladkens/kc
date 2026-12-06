@@ -26,6 +26,8 @@ fn main_help() -> String {
     "{} {}: secrets in the macOS Keychain, per project folder\n\n{} kc <command> [args]\n\n{}\n{}\n\n\
      {} a key is saved for this folder (a Git repo's main checkout) and found\n\
      from here up to /, then in the global scope; {} the global scope only.\n\n\
+     {} each key kc reads or changes, when and from which programs, never a\n\
+     value, in ~/Library/Logs/kc.log.\n\n\
      Details: {}\nDocs: {}\n",
     b("kc"),
     env!("CARGO_PKG_VERSION"),
@@ -34,6 +36,7 @@ fn main_help() -> String {
     cmds.join("\n"),
     b("Scopes:"),
     c("-g:"),
+    b("Log:"),
     c("kc help <command>"),
     env!("CARGO_PKG_REPOSITORY"),
   )
