@@ -25,7 +25,14 @@ pub fn parse(text: &[u8]) -> io::Result<Vec<Key>> {
   };
 
   let keys = text.lines().enumerate().map(|(i, x)| key(x).ok_or(i + 1));
-  keys.collect::<Result<_, _>>().map_err(|i| bad(format!("line {i}: not kc dump's output")))
+  let keys: Vec<Key> =
+    keys.collect::<Result<_, _>>().map_err(|i| bad(format!("line {i}: not kc dump's output")))?;
+  // A dump cut off on the way, as when ssh drops, can end in a line that parses, its value short.
+  if !text.is_empty() && !text.ends_with('\n') {
+    return Err(bad(format!("line {}: cut off", keys.len())));
+  }
+
+  Ok(keys)
 }
 
 /// A scope as kc writes one: `global`, a folder in the home folder (`~/…`) or another (`/…`).
@@ -94,5 +101,6 @@ mod tests {
 
     assert_eq!(parse(b"\xff").unwrap_err().to_string(), "not kc dump's output");
     assert_eq!(parse(format!("{ok}\r\n").as_bytes()).unwrap().len(), 1);
+    assert_eq!(parse(format!("{ok}\n{ok}").as_bytes()).unwrap_err().to_string(), "line 2: cut off");
   }
 }
